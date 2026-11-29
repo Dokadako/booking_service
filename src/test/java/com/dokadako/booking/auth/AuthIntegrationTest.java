@@ -5,8 +5,6 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import java.util.UUID;
-
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -83,9 +81,5 @@ class AuthIntegrationTest extends AbstractIntegrationTest {
 
         mockMvc.perform(get("/api/rooms").header(HttpHeaders.AUTHORIZATION, "Bearer forged.token.value"))
                 .andExpect(status().isUnauthorized());
-    }
-
-    private static String uniqueEmail() {
-        return "user-" + UUID.randomUUID() + "@test.local";
     }
 }

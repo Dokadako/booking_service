@@ -7,8 +7,6 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import java.util.UUID;
-
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -20,9 +18,9 @@ class RoomIntegrationTest extends AbstractIntegrationTest {
     @Test
     void adminShouldCreateUpdateAndDeleteRoom() throws Exception {
         String admin = adminToken();
-        long id = createRoom(admin, uniqueName());
+        long id = createRoom(admin, uniqueRoomName());
 
-        String newName = uniqueName();
+        String newName = uniqueRoomName();
         mockMvc.perform(put("/api/rooms/{id}", id)
                         .header(HttpHeaders.AUTHORIZATION, admin)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -40,8 +38,8 @@ class RoomIntegrationTest extends AbstractIntegrationTest {
 
     @Test
     void userShouldReadRoomsButNotModifyThem() throws Exception {
-        long id = createRoom(adminToken(), uniqueName());
-        String user = registerAndLogin("user-" + UUID.randomUUID() + "@test.local");
+        long id = createRoom(adminToken(), uniqueRoomName());
+        String user = registerAndLogin(uniqueEmail());
 
         mockMvc.perform(get("/api/rooms/{id}", id).header(HttpHeaders.AUTHORIZATION, user))
                 .andExpect(status().isOk());
@@ -52,7 +50,7 @@ class RoomIntegrationTest extends AbstractIntegrationTest {
         mockMvc.perform(post("/api/rooms")
                         .header(HttpHeaders.AUTHORIZATION, user)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(roomJson(uniqueName(), 5)))
+                        .content(roomJson(uniqueRoomName(), 5)))
                 .andExpect(status().isForbidden());
         mockMvc.perform(delete("/api/rooms/{id}", id).header(HttpHeaders.AUTHORIZATION, user))
                 .andExpect(status().isForbidden());
@@ -61,7 +59,7 @@ class RoomIntegrationTest extends AbstractIntegrationTest {
     @Test
     void shouldRejectDuplicateRoomNameIgnoringCase() throws Exception {
         String admin = adminToken();
-        String name = uniqueName();
+        String name = uniqueRoomName();
         createRoom(admin, name);
 
         mockMvc.perform(post("/api/rooms")
@@ -96,9 +94,5 @@ class RoomIntegrationTest extends AbstractIntegrationTest {
                         .header(HttpHeaders.AUTHORIZATION, adminToken()))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value("Unknown sort property 'doesNotExist'"));
-    }
-
-    private static String uniqueName() {
-        return "Room " + UUID.randomUUID();
     }
 }

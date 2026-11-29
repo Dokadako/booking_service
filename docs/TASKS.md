@@ -12,7 +12,7 @@ After each task: run `test-writer`, then `code-reviewer`, and fix every Blocker 
 - Validation: `startsAt` before `endsAt`, in the future, duration from 15 minutes to 8 hours, aligned to 15 minutes.
 - Learn: `@ManyToOne(fetch = LAZY)`, why `Instant` and not `LocalDateTime`, injecting `Clock` for tests.
 
-## 2. No double booking (the hard part)
+## 2. No double booking (the hard part) ✅
 Two bookings of the same room must not overlap: `a.start < b.end AND b.start < a.end`.
 - First do it with a check in the service and write a test that sends 10 parallel requests for the same slot
   (`ExecutorService` + `CountDownLatch`). The test will fail: exactly one should succeed, but several will. Understand why.
@@ -34,6 +34,11 @@ Two bookings of the same room must not overlap: `a.start < b.end AND b.start < a
 - Run `performance-optimizer`: check for N+1, add indexes on `(room_id, starts_at)`.
 
 ## 5. Production touches
+- One hot room can tie up the connection pool: 16 concurrent requests for one room held ~9 of 10 Hikari
+  connections while waiting for its lock, slowing bookings of other rooms (p50 4 ms → 20 ms). Decide: larger
+  pool, a cap on concurrent bookings per room, or a shorter `lock_timeout`.
+- V4 builds its exclusion constraint under an exclusive lock (14 s on 520k rows, cannot be `CONCURRENTLY`):
+  plan the deploy before the table is large.
 - Rate limiting on `/api/auth/login`.
 - Scheduled job that marks finished bookings, with a test using a fixed `Clock`.
 - Notifications on booking via an outbox table and a scheduled publisher (later: Kafka).

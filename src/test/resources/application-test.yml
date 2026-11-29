@@ -6,3 +6,8 @@ app:
   admin:
     email: admin@test.local
     password: admin-password
+spring:
+  datasource:
+    hikari:
+      # shorter than production, so a test of a lock wait does not take long
+      connection-init-sql: SET lock_timeout = '2s'

@@ -5,6 +5,9 @@ spring:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/booking}
     username: ${DB_USERNAME:booking}
     password: ${DB_PASSWORD:}
+    hikari:
+      # Give up waiting for a row lock instead of holding a pool connection forever.
+      connection-init-sql: SET lock_timeout = '${DB_LOCK_TIMEOUT:5s}'
   jpa:
     hibernate:
       ddl-auto: validate

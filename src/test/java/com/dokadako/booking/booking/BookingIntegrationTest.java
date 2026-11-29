@@ -1,5 +1,6 @@
 package com.dokadako.booking.booking;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -7,9 +8,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.time.temporal.ChronoUnit;
 import java.util.UUID;
 import java.util.stream.Stream;
 
@@ -39,15 +40,13 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
         // given
         String roomName = uniqueRoomName();
         long roomId = createRoom(adminToken(), roomName);
-        String user = registerAndLogin(uniqueEmail());
-        Instant startsAt = tomorrow().plus(Duration.ofHours(1));
-        Instant endsAt = startsAt.plus(Duration.ofMinutes(90));
+        String userToken = registerAndLogin(uniqueEmail());
+        LocalDate day = bookableDay();
+        Instant startsAt = at(day, "11:00");
+        Instant endsAt = at(day, "12:30");
 
         // when / then
-        mockMvc.perform(post("/api/bookings")
-                        .header(HttpHeaders.AUTHORIZATION, user)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(bookingJson(roomId, startsAt, endsAt)))
+        book(userToken, roomId, startsAt, endsAt)
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.id").isNumber())
                 .andExpect(jsonPath("$.roomId").value(roomId))
@@ -61,14 +60,11 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     @Test
     void shouldReturnNotFoundForUnknownRoom() throws Exception {
         // given
-        String user = registerAndLogin(uniqueEmail());
-        Instant startsAt = tomorrow();
+        String userToken = registerAndLogin(uniqueEmail());
+        LocalDate day = bookableDay();
 
         // when / then
-        mockMvc.perform(post("/api/bookings")
-                        .header(HttpHeaders.AUTHORIZATION, user)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(bookingJson(Long.MAX_VALUE, startsAt, startsAt.plus(Duration.ofHours(1)))))
+        book(userToken, Long.MAX_VALUE, at(day, "10:00"), at(day, "11:00"))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.detail").value("Room %d not found".formatted(Long.MAX_VALUE)));
     }
@@ -80,26 +76,23 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
             throws Exception {
         // given
         long roomId = createRoom(adminToken(), uniqueRoomName());
-        String user = registerAndLogin(uniqueEmail());
-        Instant base = tomorrow();
+        String userToken = registerAndLogin(uniqueEmail());
+        Instant ten = at(bookableDay(), "10:00");
 
         // when / then
-        mockMvc.perform(post("/api/bookings")
-                        .header(HttpHeaders.AUTHORIZATION, user)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(bookingJson(roomId, base.plus(startOffset), base.plus(endOffset))))
+        book(userToken, roomId, ten.plus(startOffset), ten.plus(endOffset))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value(expectedDetail));
 
-        mockMvc.perform(get("/api/bookings/my").header(HttpHeaders.AUTHORIZATION, user))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.page.totalElements").value(0));
+        // then: nothing was saved
+        assertThat(bookingsStoredIn(roomId)).isZero();
     }
 
+    /** Offsets from 10:00 on the day after tomorrow, so minus three days is yesterday. */
     static Stream<Arguments> timeRuleViolations() {
         return Stream.of(
                 Arguments.of("starts in the past",
-                        Duration.ofDays(-2), Duration.ofDays(-2).plusHours(1),
+                        Duration.ofDays(-3), Duration.ofDays(-3).plusHours(1),
                         "Booking must start in the future"),
                 Arguments.of("ends before it starts",
                         Duration.ofHours(2), Duration.ofHours(1),
@@ -118,11 +111,11 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     @Test
     void shouldRejectRequestWithAllFieldsMissing() throws Exception {
         // given
-        String user = registerAndLogin(uniqueEmail());
+        String userToken = registerAndLogin(uniqueEmail());
 
         // when / then
         mockMvc.perform(post("/api/bookings")
-                        .header(HttpHeaders.AUTHORIZATION, user)
+                        .header(HttpHeaders.AUTHORIZATION, userToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
                 .andExpect(status().isBadRequest())
@@ -136,15 +129,15 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     void shouldReportOnlyTheMissingField() throws Exception {
         // given
         long roomId = createRoom(adminToken(), uniqueRoomName());
-        String user = registerAndLogin(uniqueEmail());
+        String userToken = registerAndLogin(uniqueEmail());
 
         // when / then
         mockMvc.perform(post("/api/bookings")
-                        .header(HttpHeaders.AUTHORIZATION, user)
+                        .header(HttpHeaders.AUTHORIZATION, userToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"roomId": %d, "startsAt": "%s"}
-                                """.formatted(roomId, tomorrow())))
+                                """.formatted(roomId, at(bookableDay(), "10:00"))))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.errors.endsAt").exists())
                 .andExpect(jsonPath("$.errors.roomId").doesNotExist())
@@ -155,15 +148,15 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     void shouldRejectUnparseableTimestamp() throws Exception {
         // given
         long roomId = createRoom(adminToken(), uniqueRoomName());
-        String user = registerAndLogin(uniqueEmail());
+        String userToken = registerAndLogin(uniqueEmail());
 
         // when / then
         mockMvc.perform(post("/api/bookings")
-                        .header(HttpHeaders.AUTHORIZATION, user)
+                        .header(HttpHeaders.AUTHORIZATION, userToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"roomId": %d, "startsAt": "tomorrow at nine", "endsAt": "%s"}
-                                """.formatted(roomId, tomorrow())))
+                                """.formatted(roomId, at(bookableDay(), "10:00"))))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value(MALFORMED_BODY));
     }
@@ -172,11 +165,11 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     void shouldRejectLocalTimeWithoutZoneAndExplainTheFormat() throws Exception {
         // given
         long roomId = createRoom(adminToken(), uniqueRoomName());
-        String user = registerAndLogin(uniqueEmail());
+        String userToken = registerAndLogin(uniqueEmail());
 
         // when / then
         mockMvc.perform(post("/api/bookings")
-                        .header(HttpHeaders.AUTHORIZATION, user)
+                        .header(HttpHeaders.AUTHORIZATION, userToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"roomId": %d, "startsAt": "2030-11-02T09:00:00", "endsAt": "2030-11-02T10:00:00"}
@@ -188,12 +181,12 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     @Test
     void shouldRejectCreatingBookingWithoutToken() throws Exception {
         // given
-        Instant startsAt = tomorrow();
+        LocalDate day = bookableDay();
 
         // when / then
         mockMvc.perform(post("/api/bookings")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(bookingJson(1L, startsAt, startsAt.plus(Duration.ofHours(1)))))
+                        .content(bookingJson(1L, at(day, "10:00"), at(day, "11:00"))))
                 .andExpect(status().isUnauthorized());
     }
 
@@ -203,20 +196,20 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     void shouldListOnlyTheCallersOwnBookings() throws Exception {
         // given
         long roomId = createRoom(adminToken(), uniqueRoomName());
-        String alice = registerAndLogin(uniqueEmail());
-        String bob = registerAndLogin(uniqueEmail());
-        Instant base = tomorrow();
-        long aliceBooking = createBooking(alice, roomId, base, base.plus(Duration.ofHours(1)));
-        long bobBooking = createBooking(bob, roomId, base.plus(Duration.ofHours(2)), base.plus(Duration.ofHours(3)));
+        String aliceToken = registerAndLogin(uniqueEmail());
+        String bobToken = registerAndLogin(uniqueEmail());
+        LocalDate day = bookableDay();
+        long aliceBooking = createBooking(aliceToken, roomId, at(day, "10:00"), at(day, "11:00"));
+        long bobBooking = createBooking(bobToken, roomId, at(day, "12:00"), at(day, "13:00"));
 
         // when / then
-        mockMvc.perform(get("/api/bookings/my").header(HttpHeaders.AUTHORIZATION, alice))
+        mockMvc.perform(get("/api/bookings/my").header(HttpHeaders.AUTHORIZATION, aliceToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content.length()").value(1))
                 .andExpect(jsonPath("$.content[0].id").value(aliceBooking))
                 .andExpect(jsonPath("$.page.totalElements").value(1));
 
-        mockMvc.perform(get("/api/bookings/my").header(HttpHeaders.AUTHORIZATION, bob))
+        mockMvc.perform(get("/api/bookings/my").header(HttpHeaders.AUTHORIZATION, bobToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content.length()").value(1))
                 .andExpect(jsonPath("$.content[0].id").value(bobBooking))
@@ -226,10 +219,10 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     @Test
     void shouldReturnEmptyPageWhenUserHasNoBookings() throws Exception {
         // given
-        String user = registerAndLogin(uniqueEmail());
+        String userToken = registerAndLogin(uniqueEmail());
 
         // when / then
-        mockMvc.perform(get("/api/bookings/my").header(HttpHeaders.AUTHORIZATION, user))
+        mockMvc.perform(get("/api/bookings/my").header(HttpHeaders.AUTHORIZATION, userToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content").isEmpty())
                 .andExpect(jsonPath("$.page.totalElements").value(0));
@@ -239,14 +232,14 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     void shouldListOwnBookingsLatestStartFirstByDefault() throws Exception {
         // given: created in an order that differs from both id order and start order
         long roomId = createRoom(adminToken(), uniqueRoomName());
-        String user = registerAndLogin(uniqueEmail());
-        Instant base = tomorrow();
-        long middle = createBooking(user, roomId, base.plus(Duration.ofDays(1)), base.plus(Duration.ofDays(1)).plus(Duration.ofHours(1)));
-        long earliest = createBooking(user, roomId, base, base.plus(Duration.ofHours(1)));
-        long latest = createBooking(user, roomId, base.plus(Duration.ofDays(2)), base.plus(Duration.ofDays(2)).plus(Duration.ofHours(1)));
+        String userToken = registerAndLogin(uniqueEmail());
+        LocalDate day = bookableDay();
+        long middle = createBooking(userToken, roomId, at(day.plusDays(1), "10:00"), at(day.plusDays(1), "11:00"));
+        long earliest = createBooking(userToken, roomId, at(day, "10:00"), at(day, "11:00"));
+        long latest = createBooking(userToken, roomId, at(day.plusDays(2), "10:00"), at(day.plusDays(2), "11:00"));
 
         // when / then
-        mockMvc.perform(get("/api/bookings/my").header(HttpHeaders.AUTHORIZATION, user))
+        mockMvc.perform(get("/api/bookings/my").header(HttpHeaders.AUTHORIZATION, userToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content.length()").value(3))
                 .andExpect(jsonPath("$.content[0].id").value(latest))
@@ -258,17 +251,17 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     void shouldApplyRequestedSortAndPageSize() throws Exception {
         // given
         long roomId = createRoom(adminToken(), uniqueRoomName());
-        String user = registerAndLogin(uniqueEmail());
-        Instant base = tomorrow();
-        long middle = createBooking(user, roomId, base.plus(Duration.ofDays(1)), base.plus(Duration.ofDays(1)).plus(Duration.ofHours(1)));
-        long earliest = createBooking(user, roomId, base, base.plus(Duration.ofHours(1)));
-        createBooking(user, roomId, base.plus(Duration.ofDays(2)), base.plus(Duration.ofDays(2)).plus(Duration.ofHours(1)));
+        String userToken = registerAndLogin(uniqueEmail());
+        LocalDate day = bookableDay();
+        long middle = createBooking(userToken, roomId, at(day.plusDays(1), "10:00"), at(day.plusDays(1), "11:00"));
+        long earliest = createBooking(userToken, roomId, at(day, "10:00"), at(day, "11:00"));
+        createBooking(userToken, roomId, at(day.plusDays(2), "10:00"), at(day.plusDays(2), "11:00"));
 
         // when / then
         mockMvc.perform(get("/api/bookings/my")
                         .param("sort", "startsAt,asc")
                         .param("size", "2")
-                        .header(HttpHeaders.AUTHORIZATION, user))
+                        .header(HttpHeaders.AUTHORIZATION, userToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content.length()").value(2))
                 .andExpect(jsonPath("$.content[0].id").value(earliest))
@@ -281,12 +274,12 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     @Test
     void shouldRejectUnknownSortProperty() throws Exception {
         // given
-        String user = registerAndLogin(uniqueEmail());
+        String userToken = registerAndLogin(uniqueEmail());
 
         // when / then
         mockMvc.perform(get("/api/bookings/my")
                         .param("sort", "doesNotExist")
-                        .header(HttpHeaders.AUTHORIZATION, user))
+                        .header(HttpHeaders.AUTHORIZATION, userToken))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value("Unknown sort property 'doesNotExist'"));
     }
@@ -294,13 +287,13 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     @Test
     void shouldNotAllowSortingByInternalEntityFields() throws Exception {
         // given
-        String user = registerAndLogin(uniqueEmail());
+        String userToken = registerAndLogin(uniqueEmail());
 
         // when / then
         for (String internalField : new String[] {"user.passwordHash", "user", "room.id", "version"}) {
             mockMvc.perform(get("/api/bookings/my")
                             .param("sort", internalField)
-                            .header(HttpHeaders.AUTHORIZATION, user))
+                            .header(HttpHeaders.AUTHORIZATION, userToken))
                     .andExpect(status().isBadRequest())
                     .andExpect(jsonPath("$.detail").value("Unknown sort property '%s'".formatted(internalField)));
         }
@@ -309,18 +302,18 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     @Test
     void shouldSortByRoomName() throws Exception {
         // given
-        String admin = adminToken();
-        long roomB = createRoom(admin, "B " + UUID.randomUUID());
-        long roomA = createRoom(admin, "A " + UUID.randomUUID());
-        String user = registerAndLogin(uniqueEmail());
-        Instant startsAt = tomorrow();
-        long bookingInB = createBooking(user, roomB, startsAt, startsAt.plus(Duration.ofHours(1)));
-        long bookingInA = createBooking(user, roomA, startsAt, startsAt.plus(Duration.ofHours(1)));
+        String adminToken = adminToken();
+        long roomB = createRoom(adminToken, "B " + UUID.randomUUID());
+        long roomA = createRoom(adminToken, "A " + UUID.randomUUID());
+        String userToken = registerAndLogin(uniqueEmail());
+        LocalDate day = bookableDay();
+        long bookingInB = createBooking(userToken, roomB, at(day, "10:00"), at(day, "11:00"));
+        long bookingInA = createBooking(userToken, roomA, at(day, "10:00"), at(day, "11:00"));
 
         // when / then
         mockMvc.perform(get("/api/bookings/my")
                         .param("sort", "roomName,asc")
-                        .header(HttpHeaders.AUTHORIZATION, user))
+                        .header(HttpHeaders.AUTHORIZATION, userToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content[0].id").value(bookingInA))
                 .andExpect(jsonPath("$.content[1].id").value(bookingInB));
@@ -334,35 +327,11 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
 
     // --- helpers ---
 
+    /** Books through the API, expects 201 and returns the new booking's id. */
     private long createBooking(String token, long roomId, Instant startsAt, Instant endsAt) throws Exception {
-        String body = mockMvc.perform(post("/api/bookings")
-                        .header(HttpHeaders.AUTHORIZATION, token)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(bookingJson(roomId, startsAt, endsAt)))
+        String body = book(token, roomId, startsAt, endsAt)
                 .andExpect(status().isCreated())
                 .andReturn().getResponse().getContentAsString();
         return ((Number) JsonPath.read(body, "$.id")).longValue();
-    }
-
-    private static String bookingJson(long roomId, Instant startsAt, Instant endsAt) {
-        return """
-                {"roomId": %d, "startsAt": "%s", "endsAt": "%s"}
-                """.formatted(roomId, startsAt, endsAt);
-    }
-
-    /**
-     * The start of the current hour plus one day: always in the future and on a 15-minute boundary.
-     * Call it once per test and derive every other time from it, so all times share one base.
-     */
-    private static Instant tomorrow() {
-        return Instant.now().truncatedTo(ChronoUnit.HOURS).plus(Duration.ofDays(1));
-    }
-
-    private static String uniqueEmail() {
-        return "user-" + UUID.randomUUID() + "@test.local";
-    }
-
-    private static String uniqueRoomName() {
-        return "Room " + UUID.randomUUID();
     }
 }
