@@ -6,12 +6,11 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import java.time.Duration;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -26,72 +25,96 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.NestedExceptionUtils;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.web.servlet.ResultActions;
 
 import com.dokadako.booking.AbstractIntegrationTest;
 
 class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
 
-    private static final int THREADS = 10;
+    private static final int RACING_USERS = 10;
+
+    /**
+     * Without the room lock, 2-5% of ten-way races ended in a database deadlock and a 500
+     * (6 of 300 races in one measurement, 5 of 107 in another). Even at 2%, 150 rounds catch
+     * that regression with about 95% probability (1 - 0.98^150).
+     */
+    private static final int ROUNDS = 150;
 
     private static final String ALREADY_BOOKED = "Room is already booked for this time";
+    private static final String CREATED = HttpStatus.CREATED.toString();
+    private static final String CONFLICT = HttpStatus.CONFLICT.toString();
+
+    @Autowired
+    private JdbcClient jdbcClient;
+
+    // --- concurrent requests ---
 
     @Test
     void shouldCreateExactlyOneBookingWhenTenUsersBookTheSameSlotAtOnce() throws Exception {
-        // given: ten users, each with their own token, all aiming at the same room and hour
-        long roomId = createRoom(adminToken(), "Room " + UUID.randomUUID());
-        List<String> tokens = new ArrayList<>();
-        for (int i = 0; i < THREADS; i++) {
-            tokens.add(registerAndLogin("user-" + UUID.randomUUID() + "@test.local"));
+        // given: ten users who all want 10:00-11:00
+        String admin = adminToken();
+        List<String> users = registerUsers(RACING_USERS);
+        LocalDate day = bookableDay();
+
+        for (int round = 1; round <= ROUNDS; round++) {
+            long roomId = createRoom(admin, uniqueRoomName());
+            List<BookingAttempt> sameRoomForAll = users.stream()
+                    .map(user -> new BookingAttempt(user, roomId, at(day, "10:00"), at(day, "11:00")))
+                    .toList();
+
+            // when: in every round, all ten ask for a fresh room at the same moment
+            List<String> outcomes = bookAllAtOnce(sameRoomForAll);
+
+            // then: one winner, everyone else told the slot is taken, and one booking stored
+            assertThat(outcomes).as("outcomes in round %d", round)
+                    .containsOnly(CREATED, CONFLICT)
+                    .containsOnlyOnce(CREATED);
+            assertThat(bookingsStoredIn(roomId)).as("bookings stored in round %d", round)
+                    .isEqualTo(1);
         }
-        Instant startsAt = Instant.now().truncatedTo(ChronoUnit.HOURS).plus(Duration.ofDays(1));
-        String body = bookingJson(roomId, startsAt, startsAt.plus(Duration.ofHours(1)));
+    }
+
+    @Test
+    void shouldCreateEveryBookingWhenTenUsersBookDifferentRoomsForTheSameSlotAtOnce() throws Exception {
+        // given: ten users, each with a room of their own, all for 10:00-11:00
+        String admin = adminToken();
+        LocalDate day = bookableDay();
+        List<BookingAttempt> ownRoomEach = new ArrayList<>();
+        for (String user : registerUsers(RACING_USERS)) {
+            long roomId = createRoom(admin, uniqueRoomName());
+            ownRoomEach.add(new BookingAttempt(user, roomId, at(day, "10:00"), at(day, "11:00")));
+        }
 
         // when: all requests are released at the same moment
-        ExecutorService executor = Executors.newFixedThreadPool(THREADS);
-        CountDownLatch ready = new CountDownLatch(THREADS);
-        CountDownLatch go = new CountDownLatch(1);
-        List<Future<Integer>> responses = new ArrayList<>();
-        for (String token : tokens) {
-            responses.add(executor.submit(() -> {
-                ready.countDown();
-                go.await();
-                return mockMvc.perform(post("/api/bookings")
-                                .header(HttpHeaders.AUTHORIZATION, token)
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .content(body))
-                        .andReturn().getResponse().getStatus();
-            }));
-        }
-        ready.await();
-        go.countDown();
-        List<Integer> statuses = new ArrayList<>();
-        for (Future<Integer> response : responses) {
-            statuses.add(response.get(30, TimeUnit.SECONDS));
-        }
-        executor.shutdown();
+        List<String> outcomes = bookAllAtOnce(ownRoomEach);
 
-        // then: one winner, everyone else told the slot is taken
-        assertThat(statuses).filteredOn(s -> s == HttpStatus.CREATED.value()).hasSize(1);
-        assertThat(statuses).filteredOn(s -> s == HttpStatus.CONFLICT.value()).hasSize(THREADS - 1);
+        // then: a booking of one room never fails because of another room
+        assertThat(outcomes).hasSize(RACING_USERS).containsOnly(CREATED);
+        for (BookingAttempt attempt : ownRoomEach) {
+            assertThat(bookingsStoredIn(attempt.roomId())).as("bookings stored in room %d", attempt.roomId())
+                    .isEqualTo(1);
+        }
     }
 
     @Test
     void shouldRejectOverlappingBookingOfSameRoom() throws Exception {
         // given: 10:00-11:00 is booked
-        long roomId = createRoom(adminToken(), "Room " + UUID.randomUUID());
-        String user = registerAndLogin("user-" + UUID.randomUUID() + "@test.local");
-        Instant ten = Instant.now().truncatedTo(ChronoUnit.HOURS).plus(Duration.ofDays(1));
-        book(user, roomId, ten, ten.plus(Duration.ofHours(1)))
+        long roomId = createRoom(adminToken(), uniqueRoomName());
+        String user = registerAndLogin(uniqueEmail());
+        LocalDate day = bookableDay();
+        book(user, roomId, at(day, "10:00"), at(day, "11:00"))
                 .andExpect(status().isCreated());
 
         // when / then: 10:30-11:30 overlaps it
-        book(user, roomId, ten.plus(Duration.ofMinutes(30)), ten.plus(Duration.ofMinutes(90)))
+        book(user, roomId, at(day, "10:30"), at(day, "11:30"))
                 .andExpect(status().isConflict())
-                .andExpect(jsonPath("$.detail").value("Room is already booked for this time"));
+                .andExpect(jsonPath("$.detail").value(ALREADY_BOOKED));
     }
 
     // --- which slots count as an overlap with an existing 10:00-11:00 booking ---
@@ -202,6 +225,73 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
     }
 
     // --- helpers ---
+
+    private record BookingAttempt(String token, long roomId, Instant startsAt, Instant endsAt) {
+    }
+
+    /**
+     * Sends every attempt from its own thread, all released at the same moment, and returns how
+     * each one ended, in the order of the attempts.
+     */
+    private List<String> bookAllAtOnce(List<BookingAttempt> attempts) throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(attempts.size());
+        try {
+            CountDownLatch ready = new CountDownLatch(attempts.size());
+            CountDownLatch go = new CountDownLatch(1);
+            List<Future<String>> pending = new ArrayList<>();
+            for (BookingAttempt attempt : attempts) {
+                pending.add(executor.submit(() -> {
+                    ready.countDown();
+                    go.await();
+                    return bookAndDescribeOutcome(attempt);
+                }));
+            }
+            assertThat(ready.await(10, TimeUnit.SECONDS)).as("all threads ready to send").isTrue();
+            go.countDown();
+            List<String> outcomes = new ArrayList<>();
+            for (Future<String> outcome : pending) {
+                outcomes.add(outcome.get(10, TimeUnit.SECONDS));
+            }
+            return outcomes;
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * Sends one booking request and says how it ended: the status, such as "409 CONFLICT", or the
+     * exception the app did not handle, such as "threw CannotAcquireLockException, SQLState 40P01".
+     */
+    private String bookAndDescribeOutcome(BookingAttempt attempt) {
+        try {
+            int status = book(attempt.token(), attempt.roomId(), attempt.startsAt(), attempt.endsAt())
+                    .andReturn().getResponse().getStatus();
+            return HttpStatus.valueOf(status).toString();
+        } catch (Exception ex) {
+            // MockMvc wraps an exception the app did not handle in a ServletException
+            Throwable unhandled = ex.getCause() != null ? ex.getCause() : ex;
+            String sqlState = NestedExceptionUtils.getMostSpecificCause(ex) instanceof SQLException sql
+                    ? ", SQLState " + sql.getSQLState()
+                    : "";
+            return "threw " + unhandled.getClass().getSimpleName() + sqlState;
+        }
+    }
+
+    /** Counts the rows in the database itself, so the check does not depend on what the API reports. */
+    private long bookingsStoredIn(long roomId) {
+        return jdbcClient.sql("SELECT COUNT(*) FROM bookings WHERE room_id = ?")
+                .param(roomId)
+                .query(Long.class)
+                .single();
+    }
+
+    private List<String> registerUsers(int count) throws Exception {
+        List<String> tokens = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            tokens.add(registerAndLogin(uniqueEmail()));
+        }
+        return tokens;
+    }
 
     private void expectBookingCount(String token, int expected) throws Exception {
         mockMvc.perform(get("/api/bookings/my").header(HttpHeaders.AUTHORIZATION, token))
