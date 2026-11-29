@@ -61,7 +61,7 @@ class BookingServiceTest {
         User user = new User("user@test.local", "hash", Role.USER, NOW);
         when(roomRepository.findById(1L)).thenReturn(Optional.of(room));
         when(userRepository.getReferenceById(7L)).thenReturn(user);
-        when(bookingRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+        when(bookingRepository.saveAndFlush(any())).thenAnswer(invocation -> invocation.getArgument(0));
 
         // when
         BookingDtos.BookingResponse response =
@@ -69,7 +69,7 @@ class BookingServiceTest {
 
         // then
         ArgumentCaptor<Booking> saved = ArgumentCaptor.forClass(Booking.class);
-        verify(bookingRepository).save(saved.capture());
+        verify(bookingRepository).saveAndFlush(saved.capture());
         assertThat(saved.getValue().getRoom()).isSameAs(room);
         assertThat(saved.getValue().getUser()).isSameAs(user);
         assertThat(saved.getValue().getCreatedAt()).isEqualTo(NOW);
@@ -101,6 +101,6 @@ class BookingServiceTest {
                 new BookingDtos.CreateBookingRequest(1L, STARTS_AT, ENDS_AT)))
                 .isInstanceOf(NotFoundException.class)
                 .hasMessage("Room 1 not found");
-        verify(bookingRepository, never()).save(any());
+        verify(bookingRepository, never()).saveAndFlush(any());
     }
 }

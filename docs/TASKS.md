@@ -12,7 +12,7 @@ After each task: run `test-writer`, then `code-reviewer`, and fix every Blocker 
 - Validation: `startsAt` before `endsAt`, in the future, duration from 15 minutes to 8 hours, aligned to 15 minutes.
 - Learn: `@ManyToOne(fetch = LAZY)`, why `Instant` and not `LocalDateTime`, injecting `Clock` for tests.
 
-## 2. No double booking (the hard part)
+## 2. No double booking (the hard part) ✅
 Two bookings of the same room must not overlap: `a.start < b.end AND b.start < a.end`.
 - First do it with a check in the service and write a test that sends 10 parallel requests for the same slot
   (`ExecutorService` + `CountDownLatch`). The test will fail: exactly one should succeed, but several will. Understand why.
