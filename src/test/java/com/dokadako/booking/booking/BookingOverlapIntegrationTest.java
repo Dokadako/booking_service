@@ -1,19 +1,19 @@
 package com.dokadako.booking.booking;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
-import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -21,16 +21,14 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
+import javax.sql.DataSource;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.core.NestedExceptionUtils;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
-import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.web.servlet.ResultActions;
 
 import com.dokadako.booking.AbstractIntegrationTest;
@@ -40,32 +38,37 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
     private static final int RACING_USERS = 10;
 
     /**
-     * Without the room lock, 2-5% of ten-way races ended in a database deadlock and a 500
-     * (6 of 300 races in one measurement, 5 of 107 in another). Even at 2%, 150 rounds catch
-     * that regression with about 95% probability (1 - 0.98^150).
+     * Without the room lock, 2-5% of ten-way races go wrong: the inserts deadlock inside PostgreSQL
+     * and the losers get 503 instead of 409 (measured: 6 of 300, 5 of 107 and 29 of 600 races).
+     * Even at 2%, 150 rounds catch that regression with about 95% probability (1 - 0.98^150).
      */
     private static final int ROUNDS = 150;
 
+    /** lock_timeout is 2 s in application-test.yml; the rest is margin for a slow machine. */
+    private static final Duration LOCK_TIMEOUT_WITH_MARGIN = Duration.ofSeconds(5);
+
     private static final String ALREADY_BOOKED = "Room is already booked for this time";
+    private static final String SERVER_BUSY =
+            "The server is busy with other requests for the same data, please try again";
     private static final String CREATED = HttpStatus.CREATED.toString();
     private static final String CONFLICT = HttpStatus.CONFLICT.toString();
 
     @Autowired
-    private JdbcClient jdbcClient;
+    private DataSource dataSource;
 
     // --- concurrent requests ---
 
     @Test
     void shouldCreateExactlyOneBookingWhenTenUsersBookTheSameSlotAtOnce() throws Exception {
         // given: ten users who all want 10:00-11:00
-        String admin = adminToken();
-        List<String> users = registerUsers(RACING_USERS);
+        String adminToken = adminToken();
+        List<String> userTokens = registerUsersAndLogin(RACING_USERS);
         LocalDate day = bookableDay();
 
         for (int round = 1; round <= ROUNDS; round++) {
-            long roomId = createRoom(admin, uniqueRoomName());
-            List<BookingAttempt> sameRoomForAll = users.stream()
-                    .map(user -> new BookingAttempt(user, roomId, at(day, "10:00"), at(day, "11:00")))
+            long roomId = createRoom(adminToken, uniqueRoomName());
+            List<BookingAttempt> sameRoomForAll = userTokens.stream()
+                    .map(userToken -> new BookingAttempt(userToken, roomId, at(day, "10:00"), at(day, "11:00")))
                     .toList();
 
             // when: in every round, all ten ask for a fresh room at the same moment
@@ -83,12 +86,12 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
     @Test
     void shouldCreateEveryBookingWhenTenUsersBookDifferentRoomsForTheSameSlotAtOnce() throws Exception {
         // given: ten users, each with a room of their own, all for 10:00-11:00
-        String admin = adminToken();
+        String adminToken = adminToken();
         LocalDate day = bookableDay();
         List<BookingAttempt> ownRoomEach = new ArrayList<>();
-        for (String user : registerUsers(RACING_USERS)) {
-            long roomId = createRoom(admin, uniqueRoomName());
-            ownRoomEach.add(new BookingAttempt(user, roomId, at(day, "10:00"), at(day, "11:00")));
+        for (String userToken : registerUsersAndLogin(RACING_USERS)) {
+            long roomId = createRoom(adminToken, uniqueRoomName());
+            ownRoomEach.add(new BookingAttempt(userToken, roomId, at(day, "10:00"), at(day, "11:00")));
         }
 
         // when: all requests are released at the same moment
@@ -103,18 +106,22 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void shouldRejectOverlappingBookingOfSameRoom() throws Exception {
-        // given: 10:00-11:00 is booked
+    void shouldAnswerServiceUnavailableWhenRoomStaysLockedLongerThanLockTimeout() throws Exception {
+        // given: another transaction has locked the room and does not finish
         long roomId = createRoom(adminToken(), uniqueRoomName());
-        String user = registerAndLogin(uniqueEmail());
+        String userToken = registerAndLogin(uniqueEmail());
         LocalDate day = bookableDay();
-        book(user, roomId, at(day, "10:00"), at(day, "11:00"))
-                .andExpect(status().isCreated());
+        try (RoomLock lock = lockRoomInOpenTransaction(roomId)) {
 
-        // when / then: 10:30-11:30 overlaps it
-        book(user, roomId, at(day, "10:30"), at(day, "11:30"))
-                .andExpect(status().isConflict())
-                .andExpect(jsonPath("$.detail").value(ALREADY_BOOKED));
+            // when: the booking request has to wait for that lock
+            ResultActions response = assertTimeoutPreemptively(LOCK_TIMEOUT_WITH_MARGIN,
+                    () -> book(userToken, roomId, at(day, "10:00"), at(day, "11:00")));
+
+            // then: it gives up after lock_timeout and asks the client to try again
+            response.andExpect(status().isServiceUnavailable())
+                    .andExpect(jsonPath("$.detail").value(SERVER_BUSY));
+        }
+        assertThat(bookingsStoredIn(roomId)).isZero();
     }
 
     // --- which slots count as an overlap with an existing 10:00-11:00 booking ---
@@ -125,21 +132,20 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
             throws Exception {
         // given: the owner has booked 10:00-11:00
         long roomId = createRoom(adminToken(), uniqueRoomName());
-        String owner = registerAndLogin(uniqueEmail());
-        String other = registerAndLogin(uniqueEmail());
+        String ownerToken = registerAndLogin(uniqueEmail());
+        String otherToken = registerAndLogin(uniqueEmail());
         LocalDate day = bookableDay();
-        book(owner, roomId, at(day, "10:00"), at(day, "11:00"))
+        book(ownerToken, roomId, at(day, "10:00"), at(day, "11:00"))
                 .andExpect(status().isCreated());
 
         // when / then: another user asks for an overlapping slot in the same room
-        book(other, roomId, at(day, from), at(day, to))
+        book(otherToken, roomId, at(day, from), at(day, to))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.status").value(HttpStatus.CONFLICT.value()))
                 .andExpect(jsonPath("$.detail").value(ALREADY_BOOKED));
 
-        // then: the rejected request left nothing behind and the existing booking is still there
-        expectBookingCount(other, 0);
-        expectBookingCount(owner, 1);
+        // then: only the owner's booking is stored
+        assertThat(bookingsStoredIn(roomId)).isEqualTo(1);
     }
 
     static Stream<Arguments> slotsOverlappingTenToEleven() {
@@ -161,21 +167,20 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
             throws Exception {
         // given: the owner has booked 10:00-11:00
         long roomId = createRoom(adminToken(), uniqueRoomName());
-        String owner = registerAndLogin(uniqueEmail());
-        String other = registerAndLogin(uniqueEmail());
+        String ownerToken = registerAndLogin(uniqueEmail());
+        String otherToken = registerAndLogin(uniqueEmail());
         LocalDate day = bookableDay();
-        book(owner, roomId, at(day, "10:00"), at(day, "11:00"))
+        book(ownerToken, roomId, at(day, "10:00"), at(day, "11:00"))
                 .andExpect(status().isCreated());
 
         // when / then: the end is exclusive, so a booking that ends at 10:00 or starts at 11:00 fits
-        book(other, roomId, at(day, from), at(day, to))
+        book(otherToken, roomId, at(day, from), at(day, to))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.roomId").value(roomId))
                 .andExpect(jsonPath("$.status").value("CONFIRMED"));
 
         // then: both bookings are stored
-        expectBookingCount(other, 1);
-        expectBookingCount(owner, 1);
+        assertThat(bookingsStoredIn(roomId)).isEqualTo(2);
     }
 
     static Stream<Arguments> slotsTouchingTenToEleven() {
@@ -187,41 +192,58 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
     @Test
     void shouldAllowSameSlotInDifferentRoom() throws Exception {
         // given: 10:00-11:00 is booked in one room
-        String admin = adminToken();
-        long bookedRoom = createRoom(admin, uniqueRoomName());
-        long freeRoom = createRoom(admin, uniqueRoomName());
-        String owner = registerAndLogin(uniqueEmail());
-        String other = registerAndLogin(uniqueEmail());
+        String adminToken = adminToken();
+        long bookedRoom = createRoom(adminToken, uniqueRoomName());
+        long freeRoom = createRoom(adminToken, uniqueRoomName());
+        String ownerToken = registerAndLogin(uniqueEmail());
+        String otherToken = registerAndLogin(uniqueEmail());
         LocalDate day = bookableDay();
-        book(owner, bookedRoom, at(day, "10:00"), at(day, "11:00"))
+        book(ownerToken, bookedRoom, at(day, "10:00"), at(day, "11:00"))
                 .andExpect(status().isCreated());
 
         // when / then: the same hour in another room is free
-        book(other, freeRoom, at(day, "10:00"), at(day, "11:00"))
+        book(otherToken, freeRoom, at(day, "10:00"), at(day, "11:00"))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.roomId").value(freeRoom));
 
-        // then
-        expectBookingCount(other, 1);
-        expectBookingCount(owner, 1);
+        // then: one booking in each room
+        assertThat(bookingsStoredIn(bookedRoom)).isEqualTo(1);
+        assertThat(bookingsStoredIn(freeRoom)).isEqualTo(1);
     }
 
     @Test
     void shouldRejectUserDoubleBookingTheirOwnSlot() throws Exception {
         // given: the user has booked 10:00-11:00
         long roomId = createRoom(adminToken(), uniqueRoomName());
-        String user = registerAndLogin(uniqueEmail());
+        String userToken = registerAndLogin(uniqueEmail());
         LocalDate day = bookableDay();
-        book(user, roomId, at(day, "10:00"), at(day, "11:00"))
+        book(userToken, roomId, at(day, "10:00"), at(day, "11:00"))
                 .andExpect(status().isCreated());
 
         // when / then: the same user sends the very same request again
-        book(user, roomId, at(day, "10:00"), at(day, "11:00"))
+        book(userToken, roomId, at(day, "10:00"), at(day, "11:00"))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.detail").value(ALREADY_BOOKED));
 
         // then: still only the first booking
-        expectBookingCount(user, 1);
+        assertThat(bookingsStoredIn(roomId)).isEqualTo(1);
+    }
+
+    @Test
+    void shouldAllowBookingSlotWhoseOnlyBookingIsCancelled() throws Exception {
+        // given: 10:00-11:00 has a booking, but it is cancelled
+        long roomId = createRoom(adminToken(), uniqueRoomName());
+        String email = uniqueEmail();
+        String userToken = registerAndLogin(email);
+        LocalDate day = bookableDay();
+        insertCancelledBooking(email, roomId, at(day, "10:00"), at(day, "11:00"));
+
+        // when / then: neither the overlap check nor the database constraint counts it
+        book(userToken, roomId, at(day, "10:00"), at(day, "11:00"))
+                .andExpect(status().isCreated());
+
+        // then: the cancelled and the new booking are both stored
+        assertThat(bookingsStoredIn(roomId)).isEqualTo(2);
     }
 
     // --- helpers ---
@@ -260,7 +282,7 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
 
     /**
      * Sends one booking request and says how it ended: the status, such as "409 CONFLICT", or the
-     * exception the app did not handle, such as "threw CannotAcquireLockException, SQLState 40P01".
+     * exception the app did not handle, such as "threw IllegalStateException".
      */
     private String bookAndDescribeOutcome(BookingAttempt attempt) {
         try {
@@ -268,69 +290,51 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
                     .andReturn().getResponse().getStatus();
             return HttpStatus.valueOf(status).toString();
         } catch (Exception ex) {
-            // MockMvc wraps an exception the app did not handle in a ServletException
+            // MockMvc rethrows an exception the app did not handle, wrapped in a ServletException
             Throwable unhandled = ex.getCause() != null ? ex.getCause() : ex;
-            String sqlState = NestedExceptionUtils.getMostSpecificCause(ex) instanceof SQLException sql
-                    ? ", SQLState " + sql.getSQLState()
-                    : "";
-            return "threw " + unhandled.getClass().getSimpleName() + sqlState;
+            return "threw " + unhandled.getClass().getSimpleName();
         }
     }
 
-    /** Counts the rows in the database itself, so the check does not depend on what the API reports. */
-    private long bookingsStoredIn(long roomId) {
-        return jdbcClient.sql("SELECT COUNT(*) FROM bookings WHERE room_id = ?")
-                .param(roomId)
-                .query(Long.class)
-                .single();
-    }
-
-    private List<String> registerUsers(int count) throws Exception {
-        List<String> tokens = new ArrayList<>();
+    private List<String> registerUsersAndLogin(int count) throws Exception {
+        List<String> userTokens = new ArrayList<>();
         for (int i = 0; i < count; i++) {
-            tokens.add(registerAndLogin(uniqueEmail()));
+            userTokens.add(registerAndLogin(uniqueEmail()));
         }
-        return tokens;
+        return userTokens;
     }
 
-    private void expectBookingCount(String token, int expected) throws Exception {
-        mockMvc.perform(get("/api/bookings/my").header(HttpHeaders.AUTHORIZATION, token))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.page.totalElements").value(expected));
+    /** Writes the booking straight to the database, because the API cannot cancel bookings yet. */
+    private void insertCancelledBooking(String userEmail, long roomId, Instant startsAt, Instant endsAt) {
+        jdbcClient.sql("""
+                        INSERT INTO bookings (room_id, user_id, starts_at, ends_at, status, created_at)
+                        SELECT ?, id, ?, ?, 'CANCELLED', now() FROM users WHERE email = ?""")
+                .params(roomId, startsAt.atOffset(ZoneOffset.UTC), endsAt.atOffset(ZoneOffset.UTC), userEmail)
+                .update();
     }
 
     /**
-     * The day after tomorrow in UTC: every time of that day is at least 24 hours ahead and well
-     * within the 90-day horizon. Call it once per test so all times share the same day.
+     * Takes the same row lock on the room that a booking in progress holds, from a separate
+     * connection, and keeps its transaction open until the returned lock is closed.
      */
-    private static LocalDate bookableDay() {
-        return LocalDate.now(ZoneOffset.UTC).plusDays(2);
+    private RoomLock lockRoomInOpenTransaction(long roomId) throws SQLException {
+        Connection connection = dataSource.getConnection();
+        connection.setAutoCommit(false);
+        try (PreparedStatement select = connection.prepareStatement(
+                "SELECT id FROM rooms WHERE id = ? FOR NO KEY UPDATE")) {
+            select.setLong(1, roomId);
+            select.executeQuery();
+        }
+        return new RoomLock(connection);
     }
 
-    /** A wall-clock time such as "10:00" on the given day, in UTC. */
-    private static Instant at(LocalDate day, String time) {
-        return day.atTime(LocalTime.parse(time)).toInstant(ZoneOffset.UTC);
-    }
+    /** Closing it ends the transaction, which releases the lock. */
+    private record RoomLock(Connection connection) implements AutoCloseable {
 
-    private static String uniqueEmail() {
-        return "user-" + UUID.randomUUID() + "@test.local";
-    }
-
-    private static String uniqueRoomName() {
-        return "Room " + UUID.randomUUID();
-    }
-
-    private ResultActions book(String token, long roomId, Instant startsAt, Instant endsAt)
-            throws Exception {
-        return mockMvc.perform(post("/api/bookings")
-                .header(HttpHeaders.AUTHORIZATION, token)
-                .contentType(MediaType.APPLICATION_JSON)
-                .content(bookingJson(roomId, startsAt, endsAt)));
-    }
-
-    private static String bookingJson(long roomId, Instant startsAt, Instant endsAt) {
-        return """
-                {"roomId": %d, "startsAt": "%s", "endsAt": "%s"}
-                """.formatted(roomId, startsAt, endsAt);
+        @Override
+        public void close() throws SQLException {
+            connection.rollback();
+            connection.close();
+        }
     }
 }

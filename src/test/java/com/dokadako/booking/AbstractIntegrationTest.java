@@ -3,14 +3,22 @@ package com.dokadako.booking;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.ZoneOffset;
+import java.util.UUID;
+
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import com.jayway.jsonpath.JsonPath;
@@ -36,6 +44,11 @@ public abstract class AbstractIntegrationTest {
 
     @Autowired
     protected MockMvc mockMvc;
+
+    @Autowired
+    protected JdbcClient jdbcClient;
+
+    // --- users and rooms ---
 
     protected String login(String email, String password) throws Exception {
         String body = mockMvc.perform(post("/api/auth/login")
@@ -78,5 +91,52 @@ public abstract class AbstractIntegrationTest {
         return """
                 {"name": "%s", "capacity": %d, "description": "Test room"}
                 """.formatted(name, capacity);
+    }
+
+    protected static String uniqueEmail() {
+        return "user-" + UUID.randomUUID() + "@test.local";
+    }
+
+    protected static String uniqueRoomName() {
+        return "Room " + UUID.randomUUID();
+    }
+
+    // --- bookings ---
+
+    /** Sends a booking request; the caller checks the response. */
+    protected ResultActions book(String token, long roomId, Instant startsAt, Instant endsAt) throws Exception {
+        return mockMvc.perform(post("/api/bookings")
+                .header(HttpHeaders.AUTHORIZATION, token)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(bookingJson(roomId, startsAt, endsAt)));
+    }
+
+    protected static String bookingJson(long roomId, Instant startsAt, Instant endsAt) {
+        return """
+                {"roomId": %d, "startsAt": "%s", "endsAt": "%s"}
+                """.formatted(roomId, startsAt, endsAt);
+    }
+
+    /** Counts the room's bookings in the database itself, so the check does not depend on what the API reports. */
+    protected long bookingsStoredIn(long roomId) {
+        return jdbcClient.sql("SELECT COUNT(*) FROM bookings WHERE room_id = ?")
+                .param(roomId)
+                .query(Long.class)
+                .single();
+    }
+
+    // --- time ---
+
+    /**
+     * The day after tomorrow in UTC: every time of that day is at least 24 hours ahead and well
+     * within the 90-day horizon. Call it once per test so all times share the same day.
+     */
+    protected static LocalDate bookableDay() {
+        return LocalDate.now(ZoneOffset.UTC).plusDays(2);
+    }
+
+    /** A wall-clock time such as "10:00" on the given day, in UTC. */
+    protected static Instant at(LocalDate day, String time) {
+        return day.atTime(LocalTime.parse(time)).toInstant(ZoneOffset.UTC);
     }
 }
