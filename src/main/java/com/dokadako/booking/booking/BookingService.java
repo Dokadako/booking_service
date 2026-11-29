@@ -50,7 +50,9 @@ class BookingService {
     @Transactional
     BookingDtos.BookingResponse create(long userId, BookingDtos.CreateBookingRequest request) {
         timeRules.check(request.startsAt(), request.endsAt());
-        Room room = roomRepository.findById(request.roomId())
+        // Locking the room makes concurrent bookings of it run one after another. Without the lock,
+        // inserts racing for the same slot can deadlock inside PostgreSQL and fail with a 500.
+        Room room = roomRepository.findByIdForUpdate(request.roomId())
                 .orElseThrow(() -> new NotFoundException("Room %d not found".formatted(request.roomId())));
         // The id comes from a verified token, so a reference is enough: no extra SELECT for the user.
         User user = userRepository.getReferenceById(userId);

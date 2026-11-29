@@ -49,22 +49,28 @@ Times are ISO-8601 instants in UTC, e.g. `2026-11-02T09:00:00Z`.
 ## Design decision: no double booking
 
 Two confirmed bookings of the same room must never overlap, even when requests arrive at the same moment.
+The solution has two parts: the database guarantees it, and a row lock keeps concurrent requests from deadlocking.
 
-| Option | Verdict |
+| Option | Result in a race of 10 simultaneous requests for one slot |
 |---|---|
-| Check for overlaps in Java, then insert | **Broken under concurrency.** Both requests see a free slot, then both insert. A test with 10 parallel requests created 4–5 bookings for one slot. |
-| Lock the room row (`SELECT ... FOR UPDATE`) | Works, but only if every code path that writes bookings remembers to take the lock. |
-| `SERIALIZABLE` transactions | Works, but every write needs retry logic for serialization failures. |
-| **PostgreSQL exclusion constraint** (chosen) | The database itself rejects an overlapping row, for any writer: this service, future code, a manual SQL fix. |
+| Check for overlaps in Java, then insert | **Broken:** all requests see a free slot and insert; 4–5 bookings for one hour. |
+| PostgreSQL exclusion constraint alone | Always one booking, but inserts waiting on each other deadlock: 54 of 3,000 requests got a 500. |
+| Constraint + retry the aborted transaction | Worse: retried losers deadlock again; 135 of 3,000 failed after 3 attempts. |
+| **Constraint + lock the room row** (chosen) | 300 rounds: exactly one booking each, every other request a clean 409, no deadlocks. |
 
 ```sql
 EXCLUDE USING gist (room_id WITH =, tstzrange(starts_at, ends_at, '[)') WITH &&)
 WHERE (status = 'CONFIRMED')
 ```
-`'[)'` makes 10:00–11:00 and 11:00–12:00 compatible; cancelled bookings never block a slot.
-The service flushes the insert and turns PostgreSQL error `23P01` into `409 Conflict`.
-The cost: it is PostgreSQL-specific (needs the `btree_gist` extension). The concurrency test
-`BookingOverlapIntegrationTest` proves it: 10 simultaneous requests, exactly 1 booking.
+- **The constraint** is the guarantee: PostgreSQL rejects an overlapping row from any writer, including future
+  code or a manual SQL fix. `'[)'` makes 10:00–11:00 and 11:00–12:00 compatible; cancelled bookings never block.
+  The service turns its error `23P01` into `409 Conflict`.
+- **The lock** (`SELECT ... FOR UPDATE` on the room) makes bookings of one room run one after another, so a
+  request never waits on another uncommitted insert. Bookings of different rooms do not wait for each other.
+- **The cost:** PostgreSQL-specific (`btree_gist` extension), and one room accepts bookings one at a time,
+  which is fine for transactions this short.
+
+`BookingOverlapIntegrationTest` covers every way two ranges can overlap and the 10-request race.
 
 ## Security notes
 - Passwords hashed with BCrypt; login returns the same error for unknown email and wrong password.

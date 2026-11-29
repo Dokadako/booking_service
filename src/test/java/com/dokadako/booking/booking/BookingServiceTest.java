@@ -69,7 +69,7 @@ class BookingServiceTest {
         // given
         Room room = new Room("Blue", 6, null);
         User user = new User("user@test.local", "hash", Role.USER, NOW);
-        when(roomRepository.findById(1L)).thenReturn(Optional.of(room));
+        when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(room));
         when(userRepository.getReferenceById(7L)).thenReturn(user);
         when(bookingRepository.saveAndFlush(any())).thenAnswer(invocation -> invocation.getArgument(0));
 
@@ -104,7 +104,7 @@ class BookingServiceTest {
     @Test
     void shouldNotSaveBookingForUnknownRoom() {
         // given
-        when(roomRepository.findById(1L)).thenReturn(Optional.empty());
+        when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.empty());
 
         // when / then
         assertThatThrownBy(() -> bookingService.create(7L,
@@ -178,7 +178,7 @@ class BookingServiceTest {
     // --- helpers ---
 
     private void givenRoomAndUserExist() {
-        when(roomRepository.findById(1L)).thenReturn(Optional.of(new Room("Blue", 6, null)));
+        when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(new Room("Blue", 6, null)));
         when(userRepository.getReferenceById(7L)).thenReturn(new User("user@test.local", "hash", Role.USER, NOW));
     }
 
