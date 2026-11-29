@@ -34,6 +34,11 @@ Two bookings of the same room must not overlap: `a.start < b.end AND b.start < a
 - Run `performance-optimizer`: check for N+1, add indexes on `(room_id, starts_at)`.
 
 ## 5. Production touches
+- One hot room can tie up the connection pool: 16 concurrent requests for one room held ~9 of 10 Hikari
+  connections while waiting for its lock, slowing bookings of other rooms (p50 4 ms → 20 ms). Decide: larger
+  pool, a cap on concurrent bookings per room, or a shorter `lock_timeout`.
+- V4 builds its exclusion constraint under an exclusive lock (14 s on 520k rows, cannot be `CONCURRENTLY`):
+  plan the deploy before the table is large.
 - Rate limiting on `/api/auth/login`.
 - Scheduled job that marks finished bookings, with a test using a fixed `Clock`.
 - Notifications on booking via an outbox table and a scheduled publisher (later: Kafka).

@@ -63,6 +63,8 @@ How it works when a booking is created:
 1. **Lock the room** (`PESSIMISTIC_WRITE`; Hibernate issues `SELECT ... FOR NO KEY UPDATE` on PostgreSQL).
    Two such locks on one row conflict, so bookings of one room run one after another.
 2. **Check for an overlap** under the lock and answer `409 Conflict`. This is the normal path.
+   The check uses the constraint's own expression (`tstzrange(...) && tstzrange(...)`), so the constraint's
+   index answers it from a few index pages, however long the room's booking history grows.
 3. **Insert.** The exclusion constraint is the backstop: it rejects an overlap from any writer that skipped
    the lock, and the service turns its error `23P01` into `409` too.
 
