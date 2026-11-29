@@ -1,3 +1,7 @@
+-- Assumes no overlapping confirmed bookings exist yet: before V4 nothing prevented them, so an old local
+-- database with test data can make this migration fail. Reset it with `docker compose down -v`.
+-- Needs permission to create extensions on the database (granted to the owner since PostgreSQL 13).
+
 -- btree_gist lets one GiST index combine "=" on room_id with "&&" (overlaps) on a time range.
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 

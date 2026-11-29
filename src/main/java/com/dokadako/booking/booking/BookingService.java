@@ -22,7 +22,12 @@ import com.dokadako.booking.user.UserRepository;
 @Service
 class BookingService {
 
-    /** PostgreSQL error code for a violated exclusion constraint, here: an overlapping booking. */
+    static final String ALREADY_BOOKED = "Room is already booked for this time";
+
+    /**
+     * PostgreSQL error code for a violated exclusion constraint. It means an overlapping booking only while
+     * {@code ex_bookings_room_time_overlap} (migration V4) is the one exclusion constraint on {@code bookings}.
+     */
     private static final String EXCLUSION_VIOLATION = "23P01";
 
     private static final Map<String, String> SORTABLE_FIELDS = Map.of(
@@ -50,19 +55,25 @@ class BookingService {
     @Transactional
     BookingDtos.BookingResponse create(long userId, BookingDtos.CreateBookingRequest request) {
         timeRules.check(request.startsAt(), request.endsAt());
-        // Locking the room makes concurrent bookings of it run one after another. Without the lock,
-        // inserts racing for the same slot can deadlock inside PostgreSQL and fail with a 500.
+        // Bookings of one room are created one at a time: the lock makes the overlap check below reliable
+        // and keeps concurrent inserts from deadlocking inside PostgreSQL.
         Room room = roomRepository.findByIdForUpdate(request.roomId())
                 .orElseThrow(() -> new NotFoundException("Room %d not found".formatted(request.roomId())));
+        if (bookingRepository.existsOverlapping(request.roomId(), request.startsAt(), request.endsAt())) {
+            throw new ConflictException(ALREADY_BOOKED);
+        }
         // The id comes from a verified token, so a reference is enough: no extra SELECT for the user.
         User user = userRepository.getReferenceById(userId);
         Booking booking = new Booking(room, user, request.startsAt(), request.endsAt(), Instant.now(clock));
         try {
-            // Flush now, so an overlap rejected by the database surfaces here and not at commit.
+            // saveAndFlush runs the INSERT inside this try whatever the id strategy, so a violation is
+            // caught here instead of failing at commit as a 500.
             bookingRepository.saveAndFlush(booking);
         } catch (DataIntegrityViolationException ex) {
+            // Backstop: the database rejects an overlap that got past the check above,
+            // for example from future code that forgot to lock the room.
             if (isOverlap(ex)) {
-                throw new ConflictException("Room is already booked for this time");
+                throw new ConflictException(ALREADY_BOOKED);
             }
             throw ex;
         }

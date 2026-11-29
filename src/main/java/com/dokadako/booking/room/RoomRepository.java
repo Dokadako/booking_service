@@ -15,8 +15,9 @@ public interface RoomRepository extends JpaRepository<Room, Long> {
     boolean existsByNameIgnoreCaseAndIdNot(String name, Long id);
 
     /**
-     * Loads the room and locks its row until the transaction ends ({@code SELECT ... FOR UPDATE}),
-     * so concurrent bookings of the same room wait in line instead of deadlocking.
+     * Loads the room and locks its row until the transaction ends. On PostgreSQL, Hibernate issues
+     * {@code SELECT ... FOR NO KEY UPDATE}: two such locks on one row conflict, so bookings of the same room
+     * wait in line instead of deadlocking. Every code path that creates or re-confirms a booking must take it.
      */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select r from Room r where r.id = :id")
