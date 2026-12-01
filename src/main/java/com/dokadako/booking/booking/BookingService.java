@@ -1,9 +1,9 @@
 package com.dokadako.booking.booking;
 
-import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Map;
+import java.util.Optional;
 
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
@@ -11,7 +11,9 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.dokadako.booking.auth.CurrentUser;
 import com.dokadako.booking.common.ConflictException;
+import com.dokadako.booking.common.DatabaseErrors;
 import com.dokadako.booking.common.NotFoundException;
 import com.dokadako.booking.common.PageRequests;
 import com.dokadako.booking.room.Room;
@@ -23,12 +25,6 @@ import com.dokadako.booking.user.UserRepository;
 class BookingService {
 
     static final String ALREADY_BOOKED = "Room is already booked for this time";
-
-    /**
-     * PostgreSQL error code for a violated exclusion constraint. It means an overlapping booking only while
-     * {@code ex_bookings_room_time_overlap} (migration V4) is the one exclusion constraint on {@code bookings}.
-     */
-    private static final String EXCLUSION_VIOLATION = "23P01";
 
     private static final Map<String, String> SORTABLE_FIELDS = Map.of(
             "startsAt", "startsAt",
@@ -56,8 +52,8 @@ class BookingService {
     BookingDtos.BookingResponse create(long userId, BookingDtos.CreateBookingRequest request) {
         timeRules.check(request.startsAt(), request.endsAt());
         // Bookings of one room are created one at a time: the lock makes the overlap check below reliable
-        // and keeps concurrent inserts from deadlocking inside PostgreSQL.
-        Room room = roomRepository.findByIdForUpdate(request.roomId())
+        // and keeps concurrent inserts from deadlocking inside PostgreSQL. A deactivated room is not found.
+        Room room = roomRepository.findActiveByIdForUpdate(request.roomId())
                 .orElseThrow(() -> new NotFoundException("Room %d not found".formatted(request.roomId())));
         if (bookingRepository.existsOverlapping(request.roomId(), request.startsAt(), request.endsAt())) {
             throw new ConflictException(ALREADY_BOOKED);
@@ -70,14 +66,25 @@ class BookingService {
             // caught here instead of failing at commit as a 500.
             bookingRepository.saveAndFlush(booking);
         } catch (DataIntegrityViolationException ex) {
-            // Backstop: the database rejects an overlap that got past the check above,
-            // for example from future code that forgot to lock the room.
-            if (isOverlap(ex)) {
+            // Backstop for an overlap that got past the check, e.g. from future code that skips the room lock.
+            // 23P01 means an overlap while ex_bookings_room_time_overlap (V4) is the one exclusion constraint.
+            if (DatabaseErrors.hasSqlState(ex, DatabaseErrors.EXCLUSION_VIOLATION)) {
                 throw new ConflictException(ALREADY_BOOKED);
             }
             throw ex;
         }
         return BookingDtos.BookingResponse.from(booking);
+    }
+
+    /**
+     * Locks the booking, so two cancels of it run one after another and both answer 204.
+     * A booking that has already started cannot be cancelled (see {@link Booking#cancel}).
+     */
+    @Transactional
+    void cancel(long bookingId, CurrentUser user) {
+        Booking booking = findVisibleTo(bookingId, user)
+                .orElseThrow(() -> new NotFoundException("Booking %d not found".formatted(bookingId)));
+        booking.cancel(Instant.now(clock));
     }
 
     @Transactional(readOnly = true)
@@ -86,12 +93,13 @@ class BookingService {
                 .map(BookingDtos.BookingResponse::from);
     }
 
-    private static boolean isOverlap(DataIntegrityViolationException ex) {
-        for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
-            if (cause instanceof SQLException sqlException && EXCLUSION_VIOLATION.equals(sqlException.getSQLState())) {
-                return true;
-            }
-        }
-        return false;
+    /**
+     * Admins see every booking; anyone else only their own, so someone else's booking reads as not found
+     * rather than forbidden, and booking ids cannot be probed.
+     */
+    private Optional<Booking> findVisibleTo(long bookingId, CurrentUser user) {
+        return user.admin()
+                ? bookingRepository.findByIdForUpdate(bookingId)
+                : bookingRepository.findOwnedByIdForUpdate(bookingId, user.id());
     }
 }

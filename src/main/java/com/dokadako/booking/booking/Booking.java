@@ -15,6 +15,7 @@ import jakarta.persistence.ManyToOne;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 
+import com.dokadako.booking.common.ConflictException;
 import com.dokadako.booking.room.Room;
 import com.dokadako.booking.user.User;
 
@@ -61,6 +62,17 @@ public class Booking {
         this.endsAt = endsAt;
         this.createdAt = createdAt;
         this.status = BookingStatus.CONFIRMED;
+    }
+
+    /** Cancelling twice changes nothing; a booking that has already started can no longer be cancelled. */
+    void cancel(Instant now) {
+        if (status == BookingStatus.CANCELLED) {
+            return;
+        }
+        if (!startsAt.isAfter(now)) {
+            throw new ConflictException("Booking has already started");
+        }
+        status = BookingStatus.CANCELLED;
     }
 
     public Long getId() {

@@ -1,5 +1,6 @@
 package com.dokadako.booking.room;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -7,13 +8,19 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.sql.SQLException;
+
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 
 import com.dokadako.booking.AbstractIntegrationTest;
 
 class RoomIntegrationTest extends AbstractIntegrationTest {
+
+    private static final String CREATED = HttpStatus.CREATED.toString();
+    private static final String CONFLICT = HttpStatus.CONFLICT.toString();
 
     @Test
     void adminShouldCreateUpdateAndDeleteRoom() throws Exception {
@@ -70,6 +77,22 @@ class RoomIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void shouldAnswerConflictToOneOfTwoAdminsCreatingTheSameNameAtOnce() throws Exception {
+        // given
+        String adminToken = adminToken();
+        String name = uniqueRoomName();
+        Request create = () -> postRoom(adminToken, name);
+
+        // when: both creates pass the name check, then wait to insert while the rooms table is locked
+        Outcomes outcomes = sendBothBehind(lockRoomsTableAgainstWrites(), create, create);
+
+        // then: the unique index stops one insert, answered like the check would: 409, not 500
+        assertThat(outcomes.statuses()).containsExactlyInAnyOrder(CREATED, CONFLICT);
+        Outcome refused = CONFLICT.equals(outcomes.first().status()) ? outcomes.first() : outcomes.second();
+        assertThat(refused.detail()).isEqualTo("Room with name '%s' already exists".formatted(name));
+    }
+
+    @Test
     void shouldRejectInvalidRoom() throws Exception {
         mockMvc.perform(post("/api/rooms")
                         .header(HttpHeaders.AUTHORIZATION, adminToken())
@@ -94,5 +117,12 @@ class RoomIntegrationTest extends AbstractIntegrationTest {
                         .header(HttpHeaders.AUTHORIZATION, adminToken()))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value("Unknown sort property 'doesNotExist'"));
+    }
+
+    // --- helpers ---
+
+    /** Lets other transactions read the rooms table but not write to it, until the transaction is closed. */
+    private OpenTransaction lockRoomsTableAgainstWrites() throws SQLException {
+        return runInOpenTransaction("LOCK TABLE rooms IN SHARE MODE");
     }
 }

@@ -5,13 +5,9 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -21,13 +17,10 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
-import javax.sql.DataSource;
-
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.test.web.servlet.ResultActions;
 
@@ -52,9 +45,6 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
             "The server is busy with other requests for the same data, please try again";
     private static final String CREATED = HttpStatus.CREATED.toString();
     private static final String CONFLICT = HttpStatus.CONFLICT.toString();
-
-    @Autowired
-    private DataSource dataSource;
 
     // --- concurrent requests ---
 
@@ -111,7 +101,7 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
         long roomId = createRoom(adminToken(), uniqueRoomName());
         String userToken = registerAndLogin(uniqueEmail());
         LocalDate day = bookableDay();
-        try (RoomLock lock = lockRoomInOpenTransaction(roomId)) {
+        try (OpenTransaction lock = lockRoomInOpenTransaction(roomId)) {
 
             // when: the booking request has to wait for that lock
             ResultActions response = assertTimeoutPreemptively(LOCK_TIMEOUT_WITH_MARGIN,
@@ -236,7 +226,7 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
         String email = uniqueEmail();
         String userToken = registerAndLogin(email);
         LocalDate day = bookableDay();
-        insertCancelledBooking(email, roomId, at(day, "10:00"), at(day, "11:00"));
+        insertBooking(email, roomId, at(day, "10:00"), at(day, "11:00"), BookingStatus.CANCELLED);
 
         // when / then: neither the overlap check nor the database constraint counts it
         book(userToken, roomId, at(day, "10:00"), at(day, "11:00"))
@@ -265,7 +255,7 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
                 pending.add(executor.submit(() -> {
                     ready.countDown();
                     go.await();
-                    return bookAndDescribeOutcome(attempt);
+                    return outcomeOf(requestFor(attempt)).status();
                 }));
             }
             assertThat(ready.await(10, TimeUnit.SECONDS)).as("all threads ready to send").isTrue();
@@ -280,20 +270,8 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
         }
     }
 
-    /**
-     * Sends one booking request and says how it ended: the status, such as "409 CONFLICT", or the
-     * exception the app did not handle, such as "threw IllegalStateException".
-     */
-    private String bookAndDescribeOutcome(BookingAttempt attempt) {
-        try {
-            int status = book(attempt.token(), attempt.roomId(), attempt.startsAt(), attempt.endsAt())
-                    .andReturn().getResponse().getStatus();
-            return HttpStatus.valueOf(status).toString();
-        } catch (Exception ex) {
-            // MockMvc rethrows an exception the app did not handle, wrapped in a ServletException
-            Throwable unhandled = ex.getCause() != null ? ex.getCause() : ex;
-            return "threw " + unhandled.getClass().getSimpleName();
-        }
+    private Request requestFor(BookingAttempt attempt) {
+        return () -> book(attempt.token(), attempt.roomId(), attempt.startsAt(), attempt.endsAt());
     }
 
     private List<String> registerUsersAndLogin(int count) throws Exception {
@@ -302,39 +280,5 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
             userTokens.add(registerAndLogin(uniqueEmail()));
         }
         return userTokens;
-    }
-
-    /** Writes the booking straight to the database, because the API cannot cancel bookings yet. */
-    private void insertCancelledBooking(String userEmail, long roomId, Instant startsAt, Instant endsAt) {
-        jdbcClient.sql("""
-                        INSERT INTO bookings (room_id, user_id, starts_at, ends_at, status, created_at)
-                        SELECT ?, id, ?, ?, 'CANCELLED', now() FROM users WHERE email = ?""")
-                .params(roomId, startsAt.atOffset(ZoneOffset.UTC), endsAt.atOffset(ZoneOffset.UTC), userEmail)
-                .update();
-    }
-
-    /**
-     * Takes the same row lock on the room that a booking in progress holds, from a separate
-     * connection, and keeps its transaction open until the returned lock is closed.
-     */
-    private RoomLock lockRoomInOpenTransaction(long roomId) throws SQLException {
-        Connection connection = dataSource.getConnection();
-        connection.setAutoCommit(false);
-        try (PreparedStatement select = connection.prepareStatement(
-                "SELECT id FROM rooms WHERE id = ? FOR NO KEY UPDATE")) {
-            select.setLong(1, roomId);
-            select.executeQuery();
-        }
-        return new RoomLock(connection);
-    }
-
-    /** Closing it ends the transaction, which releases the lock. */
-    private record RoomLock(Connection connection) implements AutoCloseable {
-
-        @Override
-        public void close() throws SQLException {
-            connection.rollback();
-            connection.close();
-        }
     }
 }
