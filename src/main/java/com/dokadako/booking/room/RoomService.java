@@ -54,7 +54,10 @@ class RoomService {
 
     @Transactional
     RoomDtos.RoomResponse update(long id, RoomDtos.RoomRequest request) {
-        Room room = getRoom(id);
+        // Locked like deactivate: Hibernate writes every column, so an edit that read the room before a
+        // concurrent deactivation committed would write active = true back.
+        Room room = roomRepository.findByIdForUpdate(id)
+                .orElseThrow(() -> new NotFoundException("Room %d not found".formatted(id)));
         if (roomRepository.existsByNameIgnoreCaseAndActiveTrueAndIdNot(request.name(), id)) {
             throw new ConflictException("Room with name '%s' already exists".formatted(request.name()));
         }

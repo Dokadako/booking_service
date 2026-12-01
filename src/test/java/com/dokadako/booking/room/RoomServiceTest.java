@@ -56,7 +56,7 @@ class RoomServiceTest {
     @Test
     void shouldAllowKeepingSameNameOnUpdate() {
         Room room = new Room("Blue", 4, null);
-        when(roomRepository.findByIdAndActiveTrue(1L)).thenReturn(Optional.of(room));
+        when(roomRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(room));
         when(roomRepository.existsByNameIgnoreCaseAndActiveTrueAndIdNot("Blue", 1L)).thenReturn(false);
 
         RoomDtos.RoomResponse response = roomService.update(1L, new RoomDtos.RoomRequest("Blue", 10, "Bigger"));
@@ -67,7 +67,7 @@ class RoomServiceTest {
 
     @Test
     void shouldThrowNotFoundWhenUpdatingMissingRoom() {
-        when(roomRepository.findByIdAndActiveTrue(42L)).thenReturn(Optional.empty());
+        when(roomRepository.findByIdForUpdate(42L)).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> roomService.update(42L, new RoomDtos.RoomRequest("Blue", 4, null)))
                 .isInstanceOf(NotFoundException.class)
