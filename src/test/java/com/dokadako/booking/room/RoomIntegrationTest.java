@@ -119,6 +119,16 @@ class RoomIntegrationTest extends AbstractIntegrationTest {
                 .andExpect(jsonPath("$.detail").value("Unknown sort property 'doesNotExist'"));
     }
 
+    @Test
+    void shouldRejectPageNumberWhoseOffsetDoesNotFitInAnInt() throws Exception {
+        // page × default size 20 is far beyond Integer.MAX_VALUE, which the query's offset cannot hold
+        mockMvc.perform(get("/api/rooms")
+                        .param("page", String.valueOf(Integer.MAX_VALUE))
+                        .header(HttpHeaders.AUTHORIZATION, adminToken()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value("Page number is too large"));
+    }
+
     // --- helpers ---
 
     /** Lets other transactions read the rooms table but not write to it, until the transaction is closed. */

@@ -81,26 +81,40 @@ public abstract class AbstractIntegrationTest {
 
     // --- users and rooms ---
 
+    /** Sends a login request; the caller checks the response. */
+    protected ResultActions postLogin(String email, String password) throws Exception {
+        return mockMvc.perform(post("/api/auth/login")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(credentialsJson(email, password)));
+    }
+
+    /** Logs in, expects 200 and returns the "Bearer ..." value for the Authorization header. */
     protected String login(String email, String password) throws Exception {
-        String body = mockMvc.perform(post("/api/auth/login")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email": "%s", "password": "%s"}
-                                """.formatted(email, password)))
+        String body = postLogin(email, password)
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString();
         return "Bearer " + JsonPath.read(body, "$.accessToken");
     }
 
+    /** Sends a registration request; the caller checks the response. */
+    protected ResultActions postRegistration(String email, String password) throws Exception {
+        return mockMvc.perform(post("/api/auth/register")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(credentialsJson(email, password)));
+    }
+
+    /** Registers with the password "password123", expects 201 and returns the "Bearer ..." value. */
     protected String registerAndLogin(String email) throws Exception {
-        String body = mockMvc.perform(post("/api/auth/register")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email": "%s", "password": "password123"}
-                                """.formatted(email)))
+        String body = postRegistration(email, "password123")
                 .andExpect(status().isCreated())
                 .andReturn().getResponse().getContentAsString();
         return "Bearer " + JsonPath.read(body, "$.accessToken");
+    }
+
+    private static String credentialsJson(String email, String password) {
+        return """
+                {"email": "%s", "password": "%s"}
+                """.formatted(email, password);
     }
 
     protected String adminToken() throws Exception {

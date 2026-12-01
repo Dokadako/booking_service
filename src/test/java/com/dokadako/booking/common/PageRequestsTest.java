@@ -49,4 +49,27 @@ class PageRequestsTest {
                 .isInstanceOf(BadRequestException.class)
                 .hasMessage("Unknown sort property 'user.passwordHash'");
     }
+
+    @Test
+    void shouldRejectPageWhoseOffsetDoesNotFitInAnInt() {
+        // given: offset = page × size = 2 × Integer.MAX_VALUE
+        Pageable pageable = PageRequest.of(Integer.MAX_VALUE, 2);
+
+        // when / then
+        assertThatThrownBy(() -> PageRequests.withAllowedSort(pageable, ALLOWED))
+                .isInstanceOf(BadRequestException.class)
+                .hasMessage("Page number is too large");
+    }
+
+    @Test
+    void shouldAcceptPageWhoseOffsetIsExactlyIntegerMaxValue() {
+        // given: offset = Integer.MAX_VALUE × 1
+        Pageable pageable = PageRequest.of(Integer.MAX_VALUE, 1);
+
+        // when
+        Pageable result = PageRequests.withAllowedSort(pageable, ALLOWED);
+
+        // then
+        assertThat(result.getOffset()).isEqualTo(Integer.MAX_VALUE);
+    }
 }

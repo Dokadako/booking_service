@@ -1,5 +1,6 @@
 package com.dokadako.booking.user;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Optional;
@@ -23,6 +24,9 @@ import org.springframework.util.StringUtils;
 class AdminInitializer implements SmartInitializingSingleton {
 
     static final int MIN_PASSWORD_LENGTH = 12;
+
+    /** BCrypt refuses longer passwords; checked here so the error names ADMIN_PASSWORD. */
+    static final int MAX_PASSWORD_BYTES = 72;
 
     private static final Logger log = LoggerFactory.getLogger(AdminInitializer.class);
 
@@ -50,6 +54,9 @@ class AdminInitializer implements SmartInitializingSingleton {
         if (properties.password().length() < MIN_PASSWORD_LENGTH) {
             throw new IllegalStateException("ADMIN_PASSWORD must be at least %d characters"
                     .formatted(MIN_PASSWORD_LENGTH));
+        }
+        if (properties.password().getBytes(StandardCharsets.UTF_8).length > MAX_PASSWORD_BYTES) {
+            throw new IllegalStateException("ADMIN_PASSWORD must be at most %d bytes".formatted(MAX_PASSWORD_BYTES));
         }
         String email = Emails.normalize(properties.email());
         transactionTemplate.executeWithoutResult(status -> createOrUpdateAdmin(email));
