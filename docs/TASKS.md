@@ -48,4 +48,4 @@ Two bookings of the same room must not overlap: `a.start < b.end AND b.start < a
   not acceptable, check the role in the database for admin actions.
 - Scheduled job that marks finished bookings, with a test using a fixed `Clock`.
 - Notifications on booking via an outbox table and a scheduled publisher (later: Kafka).
-- Deploy (Render / Fly.io) and put the live Swagger link in the README.
+- Deploy (Render / Fly.io) and put the live URL in the README. Keep API docs off there, or protect them.

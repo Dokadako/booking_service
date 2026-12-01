@@ -89,7 +89,7 @@ class BookingService {
 
     @Transactional(readOnly = true)
     Page<BookingDtos.BookingResponse> findByUser(long userId, Pageable pageable) {
-        return bookingRepository.findByUserId(userId, PageRequests.withAllowedSort(pageable, SORTABLE_FIELDS))
+        return bookingRepository.findByUserId(userId, PageRequests.validated(pageable, SORTABLE_FIELDS))
                 .map(BookingDtos.BookingResponse::from);
     }
 

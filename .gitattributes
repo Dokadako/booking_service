@@ -1,0 +1,4 @@
+# Shell scripts and the Maven wrapper must keep Unix line endings, also in a Windows checkout:
+# with CRLF, the database init script fails and leaves the volume half-initialised.
+*.sh text eol=lf
+mvnw text eol=lf

@@ -1,5 +1,8 @@
 package com.dokadako.booking.auth;
 
+import com.dokadako.booking.common.MaxUtf8Bytes;
+import com.dokadako.booking.user.Passwords;
+
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
@@ -11,9 +14,13 @@ final class AuthDtos {
 
     record RegisterRequest(
             @NotBlank @Email @Size(max = 255) String email,
-            @NotBlank @Size(min = 8, max = 72) String password) {
+            @NotBlank @Size(min = 8) @MaxUtf8Bytes(Passwords.MAX_BYTES) String password) {
     }
 
+    /**
+     * Login limits only cap the request size: they do not reveal the password policy, and a password over
+     * 72 bytes is rejected as wrong in AuthService.
+     */
     record LoginRequest(
             @NotBlank @Size(max = 255) String email,
             @NotBlank @Size(max = 255) String password) {

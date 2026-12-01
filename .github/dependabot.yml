@@ -5,14 +5,22 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  # Major versions of the JDK and PostgreSQL are upgraded by hand: a new PostgreSQL major cannot start on an
+  # existing data volume, and the tests would not notice.
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: eclipse-temurin
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker-compose
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

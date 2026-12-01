@@ -26,8 +26,9 @@ docker compose up --build
 - API: http://localhost:8080
 - Swagger UI: http://localhost:8080/swagger-ui.html (enabled by `compose.yaml` for local development only)
 
-The database is created on the first start of an empty volume. After pulling changes to `compose.yaml` or
-`docker/postgres-init`, reset it: `docker compose down -v`.
+The database is created on the first start of an empty volume. A volume created by an older `compose.yaml`
+runs the app as a superuser, so the database now stays *unhealthy* on it (and the app logs a warning if it
+ever connects as a superuser). Recreate it with `docker compose down -v` — this **deletes all local data**.
 
 ## Tests
 ```bash
@@ -93,13 +94,19 @@ Rules and costs:
 `BookingOverlapIntegrationTest` covers every way two ranges can overlap and races 10 requests for 150 rounds.
 
 ## Security notes
-- **Passwords:** BCrypt; at most 72 bytes (BCrypt ignores the rest). Login gives the same error and takes the
-  same time for an unknown email and a wrong password, so it does not reveal which emails are registered.
+- **Passwords:** BCrypt, at most 72 bytes (see `Passwords`: BCrypt would ignore the rest). Login gives the same
+  error and takes the same time for an unknown email and a wrong password, so it does not reveal which emails
+  are registered.
 - **JWT:** HS256 with a key from `JWT_SECRET` (the app refuses to start with less than 256 bits). Only tokens
   with this service's issuer and an expiry are accepted; `JWT_TTL` is capped at 24 h because tokens cannot be
-  revoked. Changing `JWT_SECRET` logs everyone out; change it whenever the database is reset.
-- **Admin:** created from `ADMIN_EMAIL` / `ADMIN_PASSWORD` (at least 12 characters) before the server accepts
-  requests. Changing `ADMIN_PASSWORD` and restarting changes the admin's password.
+  revoked. Changing `JWT_SECRET` logs everyone out. Change it whenever the database is reset: user ids start
+  from 1 again, so an old token would act as whichever new user gets its id.
+- **Admin:** created from `ADMIN_EMAIL` / `ADMIN_PASSWORD` (both or neither; at least 12 characters) before
+  the server accepts requests. Consequences of keeping the admin in environment variables:
+  - changing `ADMIN_PASSWORD` and restarting changes the admin's password, but tokens already issued stay
+    valid until they expire; after a leak, change `JWT_SECRET` too;
+  - changing `ADMIN_EMAIL` creates a second admin and leaves the old one an admin (a warning is logged on
+    every start until it is demoted in the database).
 - **Database:** the app connects as a role that owns its database but is not a superuser; compose publishes
   PostgreSQL on `127.0.0.1` only.
 - **API docs** are off unless `API_DOCS_ENABLED=true`.

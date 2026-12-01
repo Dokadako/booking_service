@@ -12,9 +12,10 @@ services:
       - db-data:/var/lib/postgresql/data
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      # Over TCP: during the first start, the init script runs on a temporary server that listens on the
-      # Unix socket only, so a socket check could report ready before the app's role exists.
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d booking"]
+      # Ready = the real server accepts TCP connections (during the first start, the init script runs on a
+      # temporary socket-only server) AND the app's role exists without superuser rights. A volume created by
+      # an older compose.yaml has no such role, so it stays unhealthy instead of running the app as superuser.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d booking && psql -U postgres -d booking -tAc \"select rolsuper from pg_roles where rolname = 'booking'\" | grep -qx f"]
       interval: 5s
       retries: 10
 
@@ -31,9 +32,10 @@ services:
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       # Swagger UI for local development; keep it off in production.
-      API_DOCS_ENABLED: "true"
+      API_DOCS_ENABLED: ${API_DOCS_ENABLED:-true}
     ports:
-      - "8080:8080"
+      # Reachable from this machine only, like the database.
+      - "127.0.0.1:8080:8080"
 
 volumes:
   db-data:

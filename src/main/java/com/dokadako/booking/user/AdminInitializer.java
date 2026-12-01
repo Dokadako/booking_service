@@ -1,8 +1,8 @@
 package com.dokadako.booking.user;
 
-import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 
 import org.slf4j.Logger;
@@ -11,22 +11,16 @@ import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.springframework.util.StringUtils;
 
 /**
- * Creates or updates the administrator from ADMIN_EMAIL / ADMIN_PASSWORD, so no credentials live in code or
- * migrations. Changing ADMIN_PASSWORD and restarting changes the admin's password.
+ * Creates or updates the administrator from ADMIN_EMAIL / ADMIN_PASSWORD (validated by {@link AdminProperties}),
+ * so no credentials live in code or migrations. Changing ADMIN_PASSWORD and restarting changes the password.
  * <p>
- * Runs once all beans exist but before the web server accepts requests, so nobody can register the admin's
- * email as a regular user first.
+ * Runs when all beans exist. Spring Boot opens Tomcat's port only after that, when the context starts, so nobody
+ * can register the admin's email as a regular user first.
  */
 @Component
 class AdminInitializer implements SmartInitializingSingleton {
-
-    static final int MIN_PASSWORD_LENGTH = 12;
-
-    /** BCrypt refuses longer passwords; checked here so the error names ADMIN_PASSWORD. */
-    static final int MAX_PASSWORD_BYTES = 72;
 
     private static final Logger log = LoggerFactory.getLogger(AdminInitializer.class);
 
@@ -47,19 +41,14 @@ class AdminInitializer implements SmartInitializingSingleton {
 
     @Override
     public void afterSingletonsInstantiated() {
-        if (!StringUtils.hasText(properties.email()) || !StringUtils.hasText(properties.password())) {
+        if (!properties.isSet()) {
             log.info("ADMIN_EMAIL / ADMIN_PASSWORD not set, skipping admin creation");
             return;
         }
-        if (properties.password().length() < MIN_PASSWORD_LENGTH) {
-            throw new IllegalStateException("ADMIN_PASSWORD must be at least %d characters"
-                    .formatted(MIN_PASSWORD_LENGTH));
-        }
-        if (properties.password().getBytes(StandardCharsets.UTF_8).length > MAX_PASSWORD_BYTES) {
-            throw new IllegalStateException("ADMIN_PASSWORD must be at most %d bytes".formatted(MAX_PASSWORD_BYTES));
-        }
         String email = Emails.normalize(properties.email());
+        // One transaction for the lookup and the insert or password change.
         transactionTemplate.executeWithoutResult(status -> createOrUpdateAdmin(email));
+        warnAboutOtherAdmins(email);
     }
 
     private void createOrUpdateAdmin(String email) {
@@ -78,6 +67,17 @@ class AdminInitializer implements SmartInitializingSingleton {
         if (!passwordEncoder.matches(properties.password(), user.getPasswordHash())) {
             user.changePasswordHash(passwordEncoder.encode(properties.password()));
             log.info("Changed the password of admin user {}", email);
+        }
+    }
+
+    /** Changing ADMIN_EMAIL creates a new admin but leaves the old one an admin; say so on every start. */
+    private void warnAboutOtherAdmins(String email) {
+        List<String> others = userRepository.findEmailsByRole(Role.ADMIN).stream()
+                .filter(other -> !other.equals(email))
+                .toList();
+        if (!others.isEmpty()) {
+            log.warn("Other admin accounts exist besides ADMIN_EMAIL: {}. Demote them in the database "
+                    + "if they should no longer be admins.", others);
         }
     }
 }

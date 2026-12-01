@@ -7,6 +7,7 @@ app:
     email: admin@test.local
     password: admin-password
 springdoc:
+  # off by default (application.yml); on here, because OpenApiIntegrationTest checks the generated docs
   api-docs:
     enabled: true
 
