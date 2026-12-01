@@ -22,10 +22,10 @@ Two bookings of the same room must not overlap: `a.start < b.end AND b.start < a
   - pessimistic lock on the room row (`@Lock(PESSIMISTIC_WRITE)`).
 - Learn: transaction isolation levels, race conditions, why a check-then-insert is not safe.
 
-## 3. Cancel and ownership
+## 3. Cancel and ownership ✅
 - `DELETE /api/bookings/{id}`: only the owner or an admin; cannot cancel a booking that already started.
-- Deleting a room that has bookings currently fails on the foreign key with a 500. Decide: forbid it with `409`,
-  or replace hard delete with deactivating the room (keeps booking history), and test it.
+- Deleting a room that has bookings failed on the foreign key with a 500. Decided: rooms are deactivated, not
+  deleted (history stays), and deactivation is refused with `409` while the room has upcoming bookings.
 - Test that user A cannot see or cancel user B's booking (IDOR), expecting `404`, not `403`.
 
 ## 4. Availability

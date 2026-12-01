@@ -1,6 +1,7 @@
 package com.dokadako.booking.booking;
 
 import java.time.Instant;
+import java.util.Optional;
 
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -28,4 +29,14 @@ public interface BookingRepository extends JpaRepository<Booking, Long> {
                   and status = 'CONFIRMED'
                   and tstzrange(starts_at, ends_at, '[)') && tstzrange(:startsAt, :endsAt, '[)'))""")
     boolean existsOverlapping(long roomId, Instant startsAt, Instant endsAt);
+
+    /** Confirmed bookings of the room that have not ended yet, including one in progress. */
+    @Query("""
+            select count(b) > 0 from Booking b
+            where b.room.id = :roomId
+              and b.status = com.dokadako.booking.booking.BookingStatus.CONFIRMED
+              and b.endsAt > :now""")
+    boolean existsUpcomingInRoom(long roomId, Instant now);
+
+    Optional<Booking> findByIdAndUserId(long id, long userId);
 }

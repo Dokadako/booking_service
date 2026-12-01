@@ -3,6 +3,7 @@ package com.dokadako.booking.common;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -40,6 +41,13 @@ public class GlobalExceptionHandler {
     ProblemDetail handleLockFailure() {
         return ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE,
                 "The server is busy with other requests for the same data, please try again");
+    }
+
+    /** Another request changed the same row first ({@code @Version} mismatch); the client can reload and retry. */
+    @ExceptionHandler(OptimisticLockingFailureException.class)
+    ProblemDetail handleConcurrentChange() {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+                "The data was changed by another request, please reload and try again");
     }
 
     @ExceptionHandler(BadCredentialsException.class)

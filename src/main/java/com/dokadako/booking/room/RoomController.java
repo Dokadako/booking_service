@@ -54,6 +54,6 @@ class RoomController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @PreAuthorize("hasRole('ADMIN')")
     void delete(@PathVariable long id) {
-        roomService.delete(id);
+        roomService.deactivate(id);
     }
 }

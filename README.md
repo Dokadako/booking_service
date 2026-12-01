@@ -4,7 +4,7 @@ REST API for booking meeting rooms: users register, browse rooms and book time s
 administrators manage rooms. The focus is correctness under concurrent requests
 (no double booking), security and test coverage.
 
-> Status: in progress. Auth, room management, bookings and double-booking prevention are done; cancellation is next (see [docs/TASKS.md](docs/TASKS.md)).
+> Status: in progress. Auth, room management, bookings, double-booking prevention and cancellation are done; availability search is next (see [docs/TASKS.md](docs/TASKS.md)).
 
 ## Stack
 Java 21 · Spring Boot 4 · Spring Security (JWT, OAuth2 resource server) · Spring Data JPA / Hibernate ·
@@ -38,9 +38,11 @@ Integration tests start a real PostgreSQL with Testcontainers, so Docker must be
 | POST | `/api/auth/register` | public |
 | POST | `/api/auth/login` | public |
 | GET | `/api/rooms`, `/api/rooms/{id}` | authenticated |
-| POST, PUT, DELETE | `/api/rooms`, `/api/rooms/{id}` | ADMIN |
+| POST, PUT | `/api/rooms`, `/api/rooms/{id}` | ADMIN |
+| DELETE | `/api/rooms/{id}` — deactivates the room; `409` while it has upcoming bookings | ADMIN |
 | POST | `/api/bookings` | authenticated |
 | GET | `/api/bookings/my` | authenticated (own bookings only) |
+| DELETE | `/api/bookings/{id}` — cancels; `409` once it has started | owner or ADMIN; others get `404` |
 
 Booking rules: starts in the future but at most 90 days ahead, both ends on a 15-minute boundary, lasts from 15 minutes to 8 hours.
 `GET /api/bookings/my` can be sorted by `startsAt`, `endsAt`, `createdAt`, `status`, `roomName`, e.g. `?sort=roomName,asc`.

@@ -29,7 +29,7 @@ class RoomServiceTest {
 
     @Test
     void shouldNotSaveRoomWhenNameIsTaken() {
-        when(roomRepository.existsByNameIgnoreCase("Blue")).thenReturn(true);
+        when(roomRepository.existsByNameIgnoreCaseAndActiveTrue("Blue")).thenReturn(true);
 
         assertThatThrownBy(() -> roomService.create(new RoomDtos.RoomRequest("Blue", 4, null)))
                 .isInstanceOf(ConflictException.class);
@@ -39,8 +39,8 @@ class RoomServiceTest {
     @Test
     void shouldAllowKeepingSameNameOnUpdate() {
         Room room = new Room("Blue", 4, null);
-        when(roomRepository.findById(1L)).thenReturn(Optional.of(room));
-        when(roomRepository.existsByNameIgnoreCaseAndIdNot("Blue", 1L)).thenReturn(false);
+        when(roomRepository.findByIdAndActiveTrue(1L)).thenReturn(Optional.of(room));
+        when(roomRepository.existsByNameIgnoreCaseAndActiveTrueAndIdNot("Blue", 1L)).thenReturn(false);
 
         RoomDtos.RoomResponse response = roomService.update(1L, new RoomDtos.RoomRequest("Blue", 10, "Bigger"));
 
@@ -50,7 +50,7 @@ class RoomServiceTest {
 
     @Test
     void shouldThrowNotFoundWhenUpdatingMissingRoom() {
-        when(roomRepository.findById(42L)).thenReturn(Optional.empty());
+        when(roomRepository.findByIdAndActiveTrue(42L)).thenReturn(Optional.empty());
 
         assertThatThrownBy(() -> roomService.update(42L, new RoomDtos.RoomRequest("Blue", 4, null)))
                 .isInstanceOf(NotFoundException.class)

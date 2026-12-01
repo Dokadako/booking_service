@@ -4,6 +4,7 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Map;
+import java.util.Optional;
 
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
@@ -78,6 +79,19 @@ class BookingService {
             throw ex;
         }
         return BookingDtos.BookingResponse.from(booking);
+    }
+
+    /**
+     * Someone else's booking is reported as not found rather than forbidden, so booking ids cannot be probed.
+     * Admins can cancel any booking. Concurrent changes to one booking are caught by its {@code @Version}.
+     */
+    @Transactional
+    void cancel(long bookingId, long userId, boolean admin) {
+        Optional<Booking> booking = admin
+                ? bookingRepository.findById(bookingId)
+                : bookingRepository.findByIdAndUserId(bookingId, userId);
+        booking.orElseThrow(() -> new NotFoundException("Booking %d not found".formatted(bookingId)))
+                .cancel(Instant.now(clock));
     }
 
     @Transactional(readOnly = true)
