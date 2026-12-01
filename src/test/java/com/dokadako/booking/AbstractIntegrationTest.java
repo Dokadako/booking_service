@@ -1,22 +1,37 @@
 package com.dokadako.booking;
 
+import static org.awaitility.Awaitility.await;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
+import javax.sql.DataSource;
+
+import org.junit.jupiter.api.AfterEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
@@ -37,6 +52,9 @@ public abstract class AbstractIntegrationTest {
     protected static final String ADMIN_EMAIL = "admin@test.local";
     protected static final String ADMIN_PASSWORD = "admin-password";
 
+    /** lock_timeout is 2 s in application-test.yml: a request must be seen waiting well before it gives up. */
+    private static final Duration SEEN_WAITING_WITHIN = Duration.ofSeconds(1);
+
     @ServiceConnection
     static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17-alpine");
 
@@ -49,6 +67,17 @@ public abstract class AbstractIntegrationTest {
 
     @Autowired
     protected JdbcClient jdbcClient;
+
+    @Autowired
+    private DataSource dataSource;
+
+    /** Runs the requests of {@link #sendInBackground}; a new one for every test. */
+    private final ExecutorService background = Executors.newCachedThreadPool();
+
+    @AfterEach
+    void stopBackgroundRequests() {
+        background.shutdownNow();
+    }
 
     // --- users and rooms ---
 
@@ -78,15 +107,20 @@ public abstract class AbstractIntegrationTest {
         return login(ADMIN_EMAIL, ADMIN_PASSWORD);
     }
 
+    /** Sends a request to create a room with capacity 8; the caller checks the response. */
+    protected ResultActions postRoom(String token, String name) throws Exception {
+        return mockMvc.perform(post("/api/rooms")
+                .header(HttpHeaders.AUTHORIZATION, token)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(roomJson(name, 8)));
+    }
+
     /** Creates a room with capacity 8 and returns its id; the token must belong to an admin. */
     protected long createRoom(String token, String name) throws Exception {
-        String body = mockMvc.perform(post("/api/rooms")
-                        .header(HttpHeaders.AUTHORIZATION, token)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(roomJson(name, 8)))
+        String body = postRoom(token, name)
                 .andExpect(status().isCreated())
                 .andReturn().getResponse().getContentAsString();
-        return ((Number) JsonPath.read(body, "$.id")).longValue();
+        return idIn(body);
     }
 
     protected static String roomJson(String name, int capacity) {
@@ -118,7 +152,7 @@ public abstract class AbstractIntegrationTest {
         String body = book(token, roomId, startsAt, endsAt)
                 .andExpect(status().isCreated())
                 .andReturn().getResponse().getContentAsString();
-        return ((Number) JsonPath.read(body, "$.id")).longValue();
+        return idIn(body);
     }
 
     /** Sends a cancel request; the caller checks the response. */
@@ -143,6 +177,19 @@ public abstract class AbstractIntegrationTest {
                 .single();
     }
 
+    /** Writes a confirmed booking that started an hour ago and ends in an hour; returns its id. */
+    protected long insertBookingInProgress(String userEmail, long roomId) {
+        Instant now = Instant.now();
+        return insertBooking(userEmail, roomId,
+                now.minus(Duration.ofHours(1)), now.plus(Duration.ofHours(1)), BookingStatus.CONFIRMED);
+    }
+
+    /** Writes a confirmed booking for yesterday 10:00-11:00; returns its id. */
+    protected long insertPastBooking(String userEmail, long roomId) {
+        return insertBooking(userEmail, roomId,
+                at(pastDay(), "10:00"), at(pastDay(), "11:00"), BookingStatus.CONFIRMED);
+    }
+
     protected static String bookingJson(long roomId, Instant startsAt, Instant endsAt) {
         return """
                 {"roomId": %d, "startsAt": "%s", "endsAt": "%s"}
@@ -153,6 +200,141 @@ public abstract class AbstractIntegrationTest {
     protected long bookingsStoredIn(long roomId) {
         return jdbcClient.sql("SELECT COUNT(*) FROM bookings WHERE room_id = ?")
                 .param(roomId)
+                .query(Long.class)
+                .single();
+    }
+
+    // --- reading responses ---
+
+    /** The "id" of a JSON body. */
+    protected static long idIn(String json) {
+        return ((Number) JsonPath.read(json, "$.id")).longValue();
+    }
+
+    /** The numbers a JSON path selects, such as "$.content[*].id", as longs. */
+    protected static List<Long> idsAt(String json, String jsonPath) {
+        List<Number> numbers = JsonPath.read(json, jsonPath);
+        return numbers.stream().map(Number::longValue).toList();
+    }
+
+    // --- concurrent requests ---
+
+    /** A request to send from another thread, such as {@code () -> cancelBooking(token, bookingId)}. */
+    @FunctionalInterface
+    protected interface Request {
+        ResultActions send() throws Exception;
+    }
+
+    /**
+     * How a request ended: its status, such as "409 CONFLICT", and its body. If the app did not handle
+     * an exception, the status names it instead, such as "threw IllegalStateException", and the body is empty.
+     */
+    protected record Outcome(String status, String body) {
+
+        /** The message of a problem-detail body. */
+        public String detail() {
+            return JsonPath.read(body, "$.detail");
+        }
+
+        /** The id in the body of a 201. */
+        public long id() {
+            return idIn(body);
+        }
+    }
+
+    /** How the two requests of {@link #sendBothBehind} ended, in the order they were sent. */
+    protected record Outcomes(Outcome first, Outcome second) {
+
+        public List<String> statuses() {
+            return List.of(first.status(), second.status());
+        }
+    }
+
+    protected static Outcome outcomeOf(Request request) {
+        try {
+            MockHttpServletResponse response = request.send().andReturn().getResponse();
+            return new Outcome(HttpStatus.valueOf(response.getStatus()).toString(), response.getContentAsString());
+        } catch (Exception ex) {
+            // MockMvc rethrows an exception the app did not handle, wrapped in a ServletException
+            Throwable unhandled = ex.getCause() != null ? ex.getCause() : ex;
+            return new Outcome("threw " + unhandled.getClass().getSimpleName(), "");
+        }
+    }
+
+    protected Future<Outcome> sendInBackground(Request request) {
+        return background.submit(() -> outcomeOf(request));
+    }
+
+    /**
+     * Sends two requests that need a lock the open transaction holds: the first, and once it waits for
+     * the lock, the second. Once both wait, ends the transaction and returns how each request ended.
+     * PostgreSQL grants a row lock to its waiters in the order they arrived, so with a row lock the first
+     * request runs to its end before the second continues.
+     */
+    protected Outcomes sendBothBehind(OpenTransaction lockHolder, Request first, Request second) throws Exception {
+        Future<Outcome> firstOutcome;
+        Future<Outcome> secondOutcome;
+        try (lockHolder) {
+            firstOutcome = sendInBackground(first);
+            awaitConnectionsWaitingForALock("the first request waits for the lock", 1);
+            secondOutcome = sendInBackground(second);
+            awaitConnectionsWaitingForALock("the second request waits for the lock too", 2);
+        }
+        return new Outcomes(firstOutcome.get(10, TimeUnit.SECONDS), secondOutcome.get(10, TimeUnit.SECONDS));
+    }
+
+    /** Holds the room's row lock, the one that booking, editing and deactivating the room take. */
+    protected OpenTransaction lockRoomInOpenTransaction(long roomId) throws SQLException {
+        return runInOpenTransaction("SELECT id FROM rooms WHERE id = ? FOR NO KEY UPDATE", roomId);
+    }
+
+    /** Holds the booking's row lock, the one that cancelling it takes. Reading the booking is not blocked. */
+    protected OpenTransaction lockBookingInOpenTransaction(long bookingId) throws SQLException {
+        return runInOpenTransaction("SELECT id FROM bookings WHERE id = ? FOR NO KEY UPDATE", bookingId);
+    }
+
+    /**
+     * Runs the statement on a connection of its own, as a concurrent request would, and keeps that
+     * transaction open, with the locks it took, until the returned transaction is closed.
+     */
+    protected OpenTransaction runInOpenTransaction(String sql, Object... params) throws SQLException {
+        Connection connection = dataSource.getConnection();
+        try {
+            connection.setAutoCommit(false);
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                for (int i = 0; i < params.length; i++) {
+                    statement.setObject(i + 1, params[i]);
+                }
+                statement.execute();
+            }
+            return new OpenTransaction(connection);
+        } catch (SQLException ex) {
+            connection.close();
+            throw ex;
+        }
+    }
+
+    /** Closing it rolls the transaction back, which releases its locks. */
+    protected record OpenTransaction(Connection connection) implements AutoCloseable {
+
+        @Override
+        public void close() throws SQLException {
+            connection.rollback();
+            connection.close();
+        }
+    }
+
+    private void awaitConnectionsWaitingForALock(String alias, int count) {
+        await(alias).atMost(SEEN_WAITING_WITHIN).until(() -> connectionsWaitingForALock() == count);
+    }
+
+    /** Connections of the application to the test database whose current statement waits for a lock. */
+    private long connectionsWaitingForALock() {
+        return jdbcClient.sql("""
+                        SELECT COUNT(*) FROM pg_stat_activity
+                        WHERE datname = current_database()
+                          AND backend_type = 'client backend'
+                          AND wait_event_type = 'Lock'""")
                 .query(Long.class)
                 .single();
     }

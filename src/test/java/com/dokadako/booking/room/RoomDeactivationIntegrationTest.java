@@ -2,51 +2,35 @@ package com.dokadako.booking.room;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.awaitility.Awaitility.await;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import java.sql.Connection;
-import java.sql.SQLException;
-import java.sql.Statement;
-import java.time.Duration;
-import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-
-import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.ResultActions;
 
 import com.dokadako.booking.AbstractIntegrationTest;
 import com.dokadako.booking.booking.BookingStatus;
-import com.jayway.jsonpath.JsonPath;
 
 class RoomDeactivationIntegrationTest extends AbstractIntegrationTest {
 
     private static final String HAS_UPCOMING_BOOKINGS = "Room %d has upcoming bookings; cancel them first";
-    private static final String NOT_FOUND = "Room %d not found";
+    private static final String ROOM_NOT_FOUND = "Room %d not found";
+    private static final String CREATED = HttpStatus.CREATED.toString();
+    private static final String NO_CONTENT = HttpStatus.NO_CONTENT.toString();
+    private static final String NOT_FOUND = HttpStatus.NOT_FOUND.toString();
+    private static final String CONFLICT = HttpStatus.CONFLICT.toString();
 
-    /** lock_timeout is 2 s in application-test.yml: each request must be seen waiting well before it runs out. */
-    private static final Duration WAITING_WITHIN = Duration.ofSeconds(1);
-
-    @Autowired
-    private DataSource dataSource;
-
-    // --- a room without upcoming bookings ---
+    // --- a room without bookings that have yet to start ---
 
     @Test
     void shouldDeactivateRoomWithoutBookings() throws Exception {
@@ -84,10 +68,10 @@ class RoomDeactivationIntegrationTest extends AbstractIntegrationTest {
         // when / then
         mockMvc.perform(get("/api/rooms/{id}", roomId).header(HttpHeaders.AUTHORIZATION, adminToken))
                 .andExpect(status().isNotFound())
-                .andExpect(jsonPath("$.detail").value(NOT_FOUND.formatted(roomId)));
+                .andExpect(jsonPath("$.detail").value(ROOM_NOT_FOUND.formatted(roomId)));
         updateRoom(adminToken, roomId, uniqueRoomName())
                 .andExpect(status().isNotFound())
-                .andExpect(jsonPath("$.detail").value(NOT_FOUND.formatted(roomId)));
+                .andExpect(jsonPath("$.detail").value(ROOM_NOT_FOUND.formatted(roomId)));
     }
 
     @Test
@@ -100,7 +84,7 @@ class RoomDeactivationIntegrationTest extends AbstractIntegrationTest {
         // when / then
         book(userToken, roomId, at(day, "10:00"), at(day, "11:00"))
                 .andExpect(status().isNotFound())
-                .andExpect(jsonPath("$.detail").value(NOT_FOUND.formatted(roomId)));
+                .andExpect(jsonPath("$.detail").value(ROOM_NOT_FOUND.formatted(roomId)));
         assertThat(bookingsStoredIn(roomId)).isZero();
     }
 
@@ -113,7 +97,7 @@ class RoomDeactivationIntegrationTest extends AbstractIntegrationTest {
         // when / then
         deactivateRoom(adminToken, roomId)
                 .andExpect(status().isNotFound())
-                .andExpect(jsonPath("$.detail").value(NOT_FOUND.formatted(roomId)));
+                .andExpect(jsonPath("$.detail").value(ROOM_NOT_FOUND.formatted(roomId)));
     }
 
     @Test
@@ -140,23 +124,38 @@ class RoomDeactivationIntegrationTest extends AbstractIntegrationTest {
         long roomId = createRoom(adminToken, roomName);
         String ownerEmail = uniqueEmail();
         String ownerToken = registerAndLogin(ownerEmail);
-        long bookingId = insertBooking(ownerEmail, roomId,
-                at(pastDay(), "10:00"), at(pastDay(), "11:00"), BookingStatus.CONFIRMED);
+        long bookingId = insertPastBooking(ownerEmail, roomId);
 
         // when / then
         deactivateRoom(adminToken, roomId)
                 .andExpect(status().isNoContent());
 
         // then: the owner still sees the booking, with the room's name
-        mockMvc.perform(get("/api/bookings/my").header(HttpHeaders.AUTHORIZATION, ownerToken))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.content.length()").value(1))
-                .andExpect(jsonPath("$.content[0].id").value(bookingId))
-                .andExpect(jsonPath("$.content[0].roomName").value(roomName))
-                .andExpect(jsonPath("$.content[0].status").value("CONFIRMED"));
+        expectOnlyBookingSeenByOwner(ownerToken, bookingId, roomName);
     }
 
-    // --- a room with upcoming bookings ---
+    @Test
+    void shouldDeactivateRoomWhoseOnlyBookingIsInProgressAndKeepThatBookingInTheOwnersHistory() throws Exception {
+        // given: a meeting that started an hour ago; it cannot be cancelled any more, so it does not block
+        String adminToken = adminToken();
+        String roomName = uniqueRoomName();
+        long roomId = createRoom(adminToken, roomName);
+        String ownerEmail = uniqueEmail();
+        String ownerToken = registerAndLogin(ownerEmail);
+        long bookingId = insertBookingInProgress(ownerEmail, roomId);
+
+        // when / then
+        deactivateRoom(adminToken, roomId)
+                .andExpect(status().isNoContent());
+
+        // then: the room is no longer listed; as the newest room it would come first if it were
+        assertThat(newestRoomIdsListed(ownerToken)).doesNotContain(roomId);
+
+        // then: the meeting still shows in the owner's history
+        expectOnlyBookingSeenByOwner(ownerToken, bookingId, roomName);
+    }
+
+    // --- a room with bookings that have yet to start ---
 
     @Test
     void shouldRefuseToDeactivateRoomWithUpcomingBookingAndKeepItBookable() throws Exception {
@@ -180,20 +179,49 @@ class RoomDeactivationIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void shouldRefuseToDeactivateRoomWithBookingInProgress() throws Exception {
-        // given: a booking that started an hour ago and ends in an hour
+    void shouldListExactlyTheBookingsThatHaveNotStartedSoonestFirst() throws Exception {
+        // given: one booking of every kind; of the two ahead, the later one was booked first
         String adminToken = adminToken();
         long roomId = createRoom(adminToken, uniqueRoomName());
         String ownerEmail = uniqueEmail();
-        registerAndLogin(ownerEmail);
-        Instant now = Instant.now();
-        insertBooking(ownerEmail, roomId,
-                now.minus(Duration.ofHours(1)), now.plus(Duration.ofHours(1)), BookingStatus.CONFIRMED);
+        String ownerToken = registerAndLogin(ownerEmail);
+        LocalDate day = bookableDay();
+        long later = createBooking(ownerToken, roomId, at(day, "14:00"), at(day, "15:00"));
+        long soonest = createBooking(ownerToken, roomId, at(day, "10:00"), at(day, "11:00"));
+        long cancelled = createBooking(ownerToken, roomId, at(day, "12:00"), at(day, "13:00"));
+        cancelBooking(ownerToken, cancelled)
+                .andExpect(status().isNoContent());
+        insertPastBooking(ownerEmail, roomId);
+        insertBookingInProgress(ownerEmail, roomId);
 
-        // when / then
+        // when
+        List<Long> listed = bookingIdsBlockingDeactivation(adminToken, roomId);
+
+        // then: neither the cancelled, the past nor the one in progress
+        assertThat(listed).containsExactly(soonest, later);
+    }
+
+    @Test
+    void shouldDeactivateRoomOnceAdminHasCancelledTheBookingsTheRefusalListed() throws Exception {
+        // given: two bookings ahead, so the first attempt is refused and lists both
+        String adminToken = adminToken();
+        long roomId = createRoom(adminToken, uniqueRoomName());
+        String userToken = registerAndLogin(uniqueEmail());
+        LocalDate day = bookableDay();
+        createBooking(userToken, roomId, at(day, "10:00"), at(day, "11:00"));
+        createBooking(userToken, roomId, at(day, "12:00"), at(day, "13:00"));
+        List<Long> blocking = bookingIdsBlockingDeactivation(adminToken, roomId);
+        assertThat(blocking).hasSize(2);
+
+        // when: the admin cancels each of them
+        for (long bookingId : blocking) {
+            cancelBooking(adminToken, bookingId)
+                    .andExpect(status().isNoContent());
+        }
+
+        // then
         deactivateRoom(adminToken, roomId)
-                .andExpect(status().isConflict())
-                .andExpect(jsonPath("$.detail").value(HAS_UPCOMING_BOOKINGS.formatted(roomId)));
+                .andExpect(status().isNoContent());
     }
 
     // --- names ---
@@ -265,23 +293,63 @@ class RoomDeactivationIntegrationTest extends AbstractIntegrationTest {
                 .andExpect(status().isUnauthorized());
     }
 
-    // --- concurrent requests ---
+    // --- concurrent requests: each takes the room's lock first, so they run one after the other ---
 
     @Test
-    void shouldKeepRoomDeactivatedWhenAnUpdateReadItBeforeTheDeactivationFinished() throws Exception {
+    void shouldAnswerNotFoundToAnUpdateThatWaitedForTheDeactivation() throws Exception {
         // given
         String adminToken = adminToken();
         long roomId = createRoom(adminToken, uniqueRoomName());
+        Request deactivation = () -> deactivateRoom(adminToken, roomId);
+        Request update = () -> updateRoom(adminToken, roomId, uniqueRoomName());
 
-        // when: an update reads the room while its deactivation is in progress, and writes after it
-        RaceOutcome outcome = updateRoomReadDuringDeactivation(adminToken, roomId);
+        // when: the deactivation gets the room's lock first, the update waits for it
+        Outcomes outcomes = sendBothBehind(lockRoomInOpenTransaction(roomId), deactivation, update);
 
-        // then: the deactivation went through, and the update did not bring the room back
-        assertThat(outcome.deactivationStatus()).isEqualTo(204);
-        int roomStatus = statusOf(mockMvc.perform(get("/api/rooms/{id}", roomId)
-                .header(HttpHeaders.AUTHORIZATION, adminToken)));
-        assertThat(roomStatus).as("GET of the room after the update, which answered %d", outcome.updateStatus())
-                .isEqualTo(404);
+        // then: granted the lock, the update re-reads the row, finds no active room and writes nothing
+        assertThat(outcomes.first().status()).as("deactivation").isEqualTo(NO_CONTENT);
+        assertThat(outcomes.second().status()).as("update").isEqualTo(NOT_FOUND);
+        assertThat(outcomes.second().detail()).isEqualTo(ROOM_NOT_FOUND.formatted(roomId));
+        mockMvc.perform(get("/api/rooms/{id}", roomId).header(HttpHeaders.AUTHORIZATION, adminToken))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void shouldAnswerNotFoundToABookingThatWaitedForTheDeactivation() throws Exception {
+        // given
+        String adminToken = adminToken();
+        long roomId = createRoom(adminToken, uniqueRoomName());
+        String userToken = registerAndLogin(uniqueEmail());
+        LocalDate day = bookableDay();
+        Request deactivation = () -> deactivateRoom(adminToken, roomId);
+        Request booking = () -> book(userToken, roomId, at(day, "10:00"), at(day, "11:00"));
+
+        // when: the deactivation gets the room's lock first, the booking waits for it
+        Outcomes outcomes = sendBothBehind(lockRoomInOpenTransaction(roomId), deactivation, booking);
+
+        // then: granted the lock, the booking finds no active room, so nobody holds a booking in a deactivated room
+        assertThat(outcomes.first().status()).as("deactivation").isEqualTo(NO_CONTENT);
+        assertThat(outcomes.second().status()).as("booking").isEqualTo(NOT_FOUND);
+        assertThat(bookingsStoredIn(roomId)).isZero();
+    }
+
+    @Test
+    void shouldRefuseDeactivationThatWaitedForABookingAndListThatBooking() throws Exception {
+        // given
+        String adminToken = adminToken();
+        long roomId = createRoom(adminToken, uniqueRoomName());
+        String userToken = registerAndLogin(uniqueEmail());
+        LocalDate day = bookableDay();
+        Request booking = () -> book(userToken, roomId, at(day, "10:00"), at(day, "11:00"));
+        Request deactivation = () -> deactivateRoom(adminToken, roomId);
+
+        // when: the booking gets the room's lock first, the deactivation waits for it
+        Outcomes outcomes = sendBothBehind(lockRoomInOpenTransaction(roomId), booking, deactivation);
+
+        // then: the deactivation looks for bookings only once it has the lock, and finds the new one
+        assertThat(outcomes.first().status()).as("booking").isEqualTo(CREATED);
+        assertThat(outcomes.second().status()).as("deactivation").isEqualTo(CONFLICT);
+        assertThat(idsAt(outcomes.second().body(), "$.bookingIds")).containsExactly(outcomes.first().id());
     }
 
     // --- helpers ---
@@ -298,11 +366,13 @@ class RoomDeactivationIntegrationTest extends AbstractIntegrationTest {
         return roomId;
     }
 
-    private ResultActions postRoom(String token, String name) throws Exception {
-        return mockMvc.perform(post("/api/rooms")
-                .header(HttpHeaders.AUTHORIZATION, token)
-                .contentType(MediaType.APPLICATION_JSON)
-                .content(roomJson(name, 8)));
+    /** Tries to deactivate the room, expects the refusal and returns the booking ids it lists. */
+    private List<Long> bookingIdsBlockingDeactivation(String adminToken, long roomId) throws Exception {
+        String refusal = deactivateRoom(adminToken, roomId)
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.detail").value(HAS_UPCOMING_BOOKINGS.formatted(roomId)))
+                .andReturn().getResponse().getContentAsString();
+        return idsAt(refusal, "$.bookingIds");
     }
 
     private ResultActions updateRoom(String token, long roomId, String name) throws Exception {
@@ -319,8 +389,17 @@ class RoomDeactivationIntegrationTest extends AbstractIntegrationTest {
                         .header(HttpHeaders.AUTHORIZATION, token))
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString();
-        List<Number> ids = JsonPath.read(body, "$.content[*].id");
-        return ids.stream().map(Number::longValue).toList();
+        return idsAt(body, "$.content[*].id");
+    }
+
+    /** GET /api/bookings/my lists just this one confirmed booking, with the room's name. */
+    private void expectOnlyBookingSeenByOwner(String ownerToken, long bookingId, String roomName) throws Exception {
+        mockMvc.perform(get("/api/bookings/my").header(HttpHeaders.AUTHORIZATION, ownerToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content.length()").value(1))
+                .andExpect(jsonPath("$.content[0].id").value(bookingId))
+                .andExpect(jsonPath("$.content[0].roomName").value(roomName))
+                .andExpect(jsonPath("$.content[0].status").value(BookingStatus.CONFIRMED.name()));
     }
 
     /** Writes a room straight to the database, past the service's name check. */
@@ -328,70 +407,5 @@ class RoomDeactivationIntegrationTest extends AbstractIntegrationTest {
         jdbcClient.sql("INSERT INTO rooms (name, capacity, active) VALUES (?, 8, ?)")
                 .params(name, active)
                 .update();
-    }
-
-    private record RaceOutcome(int deactivationStatus, int updateStatus) {
-    }
-
-    /**
-     * Makes an update read the room while a deactivation of it is in progress:
-     * 1. another transaction locks the bookings table;
-     * 2. the deactivation locks the room, then waits to read the room's bookings;
-     * 3. the update reads the room, still active, then waits for the room's row to write its change;
-     * 4. once both wait, the bookings table is released, the deactivation finishes, then the update.
-     */
-    private RaceOutcome updateRoomReadDuringDeactivation(String adminToken, long roomId) throws Exception {
-        ExecutorService executor = Executors.newFixedThreadPool(2);
-        try {
-            Future<Integer> deactivation;
-            Future<Integer> update;
-            try (TableLock lock = lockBookingsTableInOpenTransaction()) {
-                deactivation = executor.submit(() -> statusOf(deactivateRoom(adminToken, roomId)));
-                await().atMost(WAITING_WITHIN).until(() -> requestsWaitingForALock() == 1);
-                update = executor.submit(() -> statusOf(updateRoom(adminToken, roomId, uniqueRoomName())));
-                await().atMost(WAITING_WITHIN).until(() -> requestsWaitingForALock() == 2);
-            }
-            return new RaceOutcome(deactivation.get(10, TimeUnit.SECONDS), update.get(10, TimeUnit.SECONDS));
-        } finally {
-            executor.shutdownNow();
-        }
-    }
-
-    private static int statusOf(ResultActions response) {
-        return response.andReturn().getResponse().getStatus();
-    }
-
-    /** Connections of this database whose current statement waits for a lock. */
-    private long requestsWaitingForALock() {
-        return jdbcClient.sql("""
-                        SELECT COUNT(*) FROM pg_stat_activity
-                        WHERE datname = current_database()
-                          AND backend_type = 'client backend'
-                          AND wait_event_type = 'Lock'""")
-                .query(Long.class)
-                .single();
-    }
-
-    /**
-     * Locks the bookings table against reads, from a separate connection, and keeps the transaction
-     * open until the returned lock is closed.
-     */
-    private TableLock lockBookingsTableInOpenTransaction() throws SQLException {
-        Connection connection = dataSource.getConnection();
-        connection.setAutoCommit(false);
-        try (Statement lock = connection.createStatement()) {
-            lock.execute("LOCK TABLE bookings IN ACCESS EXCLUSIVE MODE");
-        }
-        return new TableLock(connection);
-    }
-
-    /** Closing it ends the transaction, which releases the lock. */
-    private record TableLock(Connection connection) implements AutoCloseable {
-
-        @Override
-        public void close() throws SQLException {
-            connection.rollback();
-            connection.close();
-        }
     }
 }
