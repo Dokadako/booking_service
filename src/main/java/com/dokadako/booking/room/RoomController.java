@@ -50,10 +50,14 @@ class RoomController {
         return roomService.update(id, request);
     }
 
+    /**
+     * Deactivates the room (see RoomService.deactivate). Repeating it answers 404, because a deactivated room no
+     * longer exists for the API; a cancelled booking, by contrast, stays visible in /api/bookings/my.
+     */
     @DeleteMapping("/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     @PreAuthorize("hasRole('ADMIN')")
-    void delete(@PathVariable long id) {
+    void deactivate(@PathVariable long id) {
         roomService.deactivate(id);
     }
 }

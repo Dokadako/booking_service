@@ -33,7 +33,9 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(ConflictException.class)
     ProblemDetail handleConflict(ConflictException ex) {
-        return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+        ex.getProperties().forEach(problem::setProperty);
+        return problem;
     }
 
     /** A database lock was not granted in time ({@code lock_timeout}); safe for the client to retry. */

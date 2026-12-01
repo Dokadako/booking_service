@@ -1,13 +1,17 @@
 package com.dokadako.booking.booking;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
+
+import jakarta.persistence.LockModeType;
 
 public interface BookingRepository extends JpaRepository<Booking, Long> {
 
@@ -30,13 +34,22 @@ public interface BookingRepository extends JpaRepository<Booking, Long> {
                   and tstzrange(starts_at, ends_at, '[)') && tstzrange(:startsAt, :endsAt, '[)'))""")
     boolean existsOverlapping(long roomId, Instant startsAt, Instant endsAt);
 
-    /** Confirmed bookings of the room that have not ended yet, including one in progress. */
-    @Query("""
-            select count(b) > 0 from Booking b
-            where b.room.id = :roomId
-              and b.status = com.dokadako.booking.booking.BookingStatus.CONFIRMED
-              and b.endsAt > :now""")
-    boolean existsUpcomingInRoom(long roomId, Instant now);
+    /** Ids of the room's confirmed bookings that have not started yet, soonest first. */
+    @Query(nativeQuery = true, value = """
+            select id from bookings
+            where room_id = :roomId
+              and status = 'CONFIRMED'
+              and starts_at > :now
+            order by starts_at""")
+    List<Long> findUpcomingIdsInRoom(long roomId, Instant now);
 
-    Optional<Booking> findByIdAndUserId(long id, long userId);
+    /** Locks the booking row, so a second cancel waits for the first and then sees the booking cancelled. */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select b from Booking b where b.id = :id")
+    Optional<Booking> findByIdForUpdate(long id);
+
+    /** Like {@link #findByIdForUpdate}, but only if the booking belongs to this user. */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select b from Booking b where b.id = :id and b.user.id = :userId")
+    Optional<Booking> findOwnedByIdForUpdate(long id, long userId);
 }

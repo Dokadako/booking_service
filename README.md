@@ -39,10 +39,13 @@ Integration tests start a real PostgreSQL with Testcontainers, so Docker must be
 | POST | `/api/auth/login` | public |
 | GET | `/api/rooms`, `/api/rooms/{id}` | authenticated |
 | POST, PUT | `/api/rooms`, `/api/rooms/{id}` | ADMIN |
-| DELETE | `/api/rooms/{id}` — deactivates the room; `409` while it has upcoming bookings | ADMIN |
+| DELETE | `/api/rooms/{id}` — deactivates the room; `409` with `bookingIds` while bookings that have not started remain | ADMIN |
 | POST | `/api/bookings` | authenticated |
 | GET | `/api/bookings/my` | authenticated (own bookings only) |
 | DELETE | `/api/bookings/{id}` — cancels; `409` once it has started | owner or ADMIN; others get `404` |
+
+A deactivated room disappears from the API (repeating DELETE answers `404`) but its past bookings keep it in
+their history; a meeting already in progress ends normally. A cancelled booking stays visible in `/my`.
 
 Booking rules: starts in the future but at most 90 days ahead, both ends on a 15-minute boundary, lasts from 15 minutes to 8 hours.
 `GET /api/bookings/my` can be sorted by `startsAt`, `endsAt`, `createdAt`, `status`, `roomName`, e.g. `?sort=roomName,asc`.
@@ -77,8 +80,9 @@ WHERE (status = 'CONFIRMED')
 `'[)'` makes 10:00–11:00 and 11:00–12:00 compatible; cancelled bookings never block a slot.
 
 Rules and costs:
-- **Every code path that creates or re-confirms a booking must lock the room first**; without it, concurrent
-  inserts can deadlock again (40P01).
+- **Every code path that creates or re-confirms a booking, or changes a room (edit, deactivate), must lock the
+  room first.** Without it, concurrent inserts can deadlock again (40P01), a booking can slip into a room being
+  deactivated, and an edit can undo a deactivation (Hibernate writes every column, `active` included).
 - Waiting for the lock is capped by `lock_timeout` (`DB_LOCK_TIMEOUT`, default 5 s), answered with `503`,
   so a stuck lock cannot hold pool connections forever. While requests wait, they do hold a connection.
 - PostgreSQL-specific: needs the `btree_gist` extension and permission to create it.
