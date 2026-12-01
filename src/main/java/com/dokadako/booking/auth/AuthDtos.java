@@ -15,8 +15,8 @@ final class AuthDtos {
     }
 
     record LoginRequest(
-            @NotBlank String email,
-            @NotBlank String password) {
+            @NotBlank @Size(max = 255) String email,
+            @NotBlank @Size(max = 255) String password) {
     }
 
     record TokenResponse(String accessToken, String tokenType, long expiresIn) {

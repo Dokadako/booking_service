@@ -22,6 +22,10 @@ public final class PageRequests {
      * @param allowed API field name to entity property path
      */
     public static Pageable withAllowedSort(Pageable pageable, Map<String, String> allowed) {
+        // The query takes the offset (page × size) as an int; a larger one used to fail with a 500.
+        if (pageable.getOffset() > Integer.MAX_VALUE) {
+            throw new BadRequestException("Page number is too large");
+        }
         Sort sort = Sort.unsorted();
         for (Sort.Order order : pageable.getSort()) {
             String property = allowed.get(order.getProperty());

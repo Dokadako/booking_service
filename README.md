@@ -20,11 +20,14 @@ RFC 9457 problem details from a single `GlobalExceptionHandler`.
 
 ## Run locally
 ```bash
-cp .env.example .env        # then set DB_PASSWORD, JWT_SECRET (openssl rand -base64 32), admin credentials
+cp .env.example .env        # then fill in every value; JWT_SECRET: openssl rand -base64 32
 docker compose up --build
 ```
 - API: http://localhost:8080
-- Swagger UI: http://localhost:8080/swagger-ui.html
+- Swagger UI: http://localhost:8080/swagger-ui.html (enabled by `compose.yaml` for local development only)
+
+The database is created on the first start of an empty volume. After pulling changes to `compose.yaml` or
+`docker/postgres-init`, reset it: `docker compose down -v`.
 
 ## Tests
 ```bash
@@ -90,6 +93,17 @@ Rules and costs:
 `BookingOverlapIntegrationTest` covers every way two ranges can overlap and races 10 requests for 150 rounds.
 
 ## Security notes
-- Passwords hashed with BCrypt; login returns the same error for unknown email and wrong password.
-- JWT signed with HS256; the key comes from `JWT_SECRET` and the app refuses to start with a key shorter than 256 bits.
-- No credentials in code: the first admin is created from `ADMIN_EMAIL` / `ADMIN_PASSWORD`.
+- **Passwords:** BCrypt; at most 72 bytes (BCrypt ignores the rest). Login gives the same error and takes the
+  same time for an unknown email and a wrong password, so it does not reveal which emails are registered.
+- **JWT:** HS256 with a key from `JWT_SECRET` (the app refuses to start with less than 256 bits). Only tokens
+  with this service's issuer and an expiry are accepted; `JWT_TTL` is capped at 24 h because tokens cannot be
+  revoked. Changing `JWT_SECRET` logs everyone out; change it whenever the database is reset.
+- **Admin:** created from `ADMIN_EMAIL` / `ADMIN_PASSWORD` (at least 12 characters) before the server accepts
+  requests. Changing `ADMIN_PASSWORD` and restarting changes the admin's password.
+- **Database:** the app connects as a role that owns its database but is not a superuser; compose publishes
+  PostgreSQL on `127.0.0.1` only.
+- **API docs** are off unless `API_DOCS_ENABLED=true`.
+- **Supply chain:** CI has read-only permissions; actions, Docker images and the Maven download are pinned by
+  SHA/digest/checksum, and Dependabot proposes updates weekly.
+- **Known gaps** (see [docs/TASKS.md](docs/TASKS.md)): no limit on login attempts yet, registration reveals
+  whether an email is taken, no per-user booking limits.

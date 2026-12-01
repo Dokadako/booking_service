@@ -6,6 +6,10 @@ app:
   admin:
     email: admin@test.local
     password: admin-password
+springdoc:
+  api-docs:
+    enabled: true
+
 spring:
   datasource:
     hikari:

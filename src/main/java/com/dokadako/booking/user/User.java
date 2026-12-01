@@ -43,6 +43,10 @@ public class User {
         this.createdAt = createdAt;
     }
 
+    void changePasswordHash(String passwordHash) {
+        this.passwordHash = passwordHash;
+    }
+
     public Long getId() {
         return id;
     }
