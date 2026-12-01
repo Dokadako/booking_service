@@ -22,7 +22,6 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 
 import com.dokadako.booking.AbstractIntegrationTest;
-import com.jayway.jsonpath.JsonPath;
 
 class BookingIntegrationTest extends AbstractIntegrationTest {
 
@@ -323,15 +322,5 @@ class BookingIntegrationTest extends AbstractIntegrationTest {
     void shouldRejectListingBookingsWithoutToken() throws Exception {
         mockMvc.perform(get("/api/bookings/my"))
                 .andExpect(status().isUnauthorized());
-    }
-
-    // --- helpers ---
-
-    /** Books through the API, expects 201 and returns the new booking's id. */
-    private long createBooking(String token, long roomId, Instant startsAt, Instant endsAt) throws Exception {
-        String body = book(token, roomId, startsAt, endsAt)
-                .andExpect(status().isCreated())
-                .andReturn().getResponse().getContentAsString();
-        return ((Number) JsonPath.read(body, "$.id")).longValue();
     }
 }

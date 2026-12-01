@@ -11,7 +11,6 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -236,7 +235,7 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
         String email = uniqueEmail();
         String userToken = registerAndLogin(email);
         LocalDate day = bookableDay();
-        insertCancelledBooking(email, roomId, at(day, "10:00"), at(day, "11:00"));
+        insertBooking(email, roomId, at(day, "10:00"), at(day, "11:00"), BookingStatus.CANCELLED);
 
         // when / then: neither the overlap check nor the database constraint counts it
         book(userToken, roomId, at(day, "10:00"), at(day, "11:00"))
@@ -302,15 +301,6 @@ class BookingOverlapIntegrationTest extends AbstractIntegrationTest {
             userTokens.add(registerAndLogin(uniqueEmail()));
         }
         return userTokens;
-    }
-
-    /** Writes the booking straight to the database, because the API cannot cancel bookings yet. */
-    private void insertCancelledBooking(String userEmail, long roomId, Instant startsAt, Instant endsAt) {
-        jdbcClient.sql("""
-                        INSERT INTO bookings (room_id, user_id, starts_at, ends_at, status, created_at)
-                        SELECT ?, id, ?, ?, 'CANCELLED', now() FROM users WHERE email = ?""")
-                .params(roomId, startsAt.atOffset(ZoneOffset.UTC), endsAt.atOffset(ZoneOffset.UTC), userEmail)
-                .update();
     }
 
     /**

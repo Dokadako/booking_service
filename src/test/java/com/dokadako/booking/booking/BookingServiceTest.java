@@ -3,6 +3,7 @@ package com.dokadako.booking.booking;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -47,6 +48,7 @@ class BookingServiceTest {
     private static final Instant ENDS_AT = STARTS_AT.plus(Duration.ofHours(1));
     private static final long USER_ID = 7L;
     private static final long ROOM_ID = 1L;
+    private static final long BOOKING_ID = 42L;
 
     /** The message clients see, spelled out here so that changing it is a deliberate decision. */
     private static final String ALREADY_BOOKED = "Room is already booked for this time";
@@ -218,7 +220,77 @@ class BookingServiceTest {
                                 new IllegalStateException("not a JDBC error"))));
     }
 
+    // --- cancel ---
+
+    @Test
+    void shouldLookOnlyAmongTheUsersOwnBookingsWhenUserCancels() {
+        // given
+        Booking booking = confirmedBookingStartingAt(STARTS_AT);
+        when(bookingRepository.findByIdAndUserId(BOOKING_ID, USER_ID)).thenReturn(Optional.of(booking));
+
+        // when
+        bookingService.cancel(BOOKING_ID, USER_ID, false);
+
+        // then
+        assertThat(booking.getStatus()).isEqualTo(BookingStatus.CANCELLED);
+        verify(bookingRepository, never()).findById(any());
+    }
+
+    @Test
+    void shouldLookAmongAllBookingsWhenAdminCancels() {
+        // given: the admin's own id is not the owner's, so only a lookup by id alone finds it
+        Booking booking = confirmedBookingStartingAt(STARTS_AT);
+        when(bookingRepository.findById(BOOKING_ID)).thenReturn(Optional.of(booking));
+
+        // when
+        bookingService.cancel(BOOKING_ID, USER_ID, true);
+
+        // then
+        assertThat(booking.getStatus()).isEqualTo(BookingStatus.CANCELLED);
+        verify(bookingRepository, never()).findByIdAndUserId(anyLong(), anyLong());
+    }
+
+    @Test
+    void shouldReportSomeoneElsesBookingAsNotFound() {
+        // given: the booking exists, but not among this user's
+        when(bookingRepository.findByIdAndUserId(BOOKING_ID, USER_ID)).thenReturn(Optional.empty());
+
+        // when / then
+        assertThatThrownBy(() -> bookingService.cancel(BOOKING_ID, USER_ID, false))
+                .isExactlyInstanceOf(NotFoundException.class)
+                .hasMessage("Booking 42 not found");
+    }
+
+    @Test
+    void shouldReportUnknownBookingAsNotFoundToAdmin() {
+        // given
+        when(bookingRepository.findById(BOOKING_ID)).thenReturn(Optional.empty());
+
+        // when / then
+        assertThatThrownBy(() -> bookingService.cancel(BOOKING_ID, USER_ID, true))
+                .isExactlyInstanceOf(NotFoundException.class)
+                .hasMessage("Booking 42 not found");
+    }
+
+    @Test
+    void shouldTakeTheTimeForTheStartedCheckFromTheInjectedClock() {
+        // given: started a minute before the fixed clock's time; by the real clock, years earlier, it lies ahead
+        Booking booking = confirmedBookingStartingAt(NOW.minus(Duration.ofMinutes(1)));
+        when(bookingRepository.findByIdAndUserId(BOOKING_ID, USER_ID)).thenReturn(Optional.of(booking));
+
+        // when / then
+        assertThatThrownBy(() -> bookingService.cancel(BOOKING_ID, USER_ID, false))
+                .isExactlyInstanceOf(ConflictException.class)
+                .hasMessage("Booking has already started");
+        assertThat(booking.getStatus()).isEqualTo(BookingStatus.CONFIRMED);
+    }
+
     // --- helpers ---
+
+    private static Booking confirmedBookingStartingAt(Instant startsAt) {
+        return new Booking(new Room("Blue", 6, null), new User("user@test.local", "hash", Role.USER, NOW),
+                startsAt, startsAt.plus(Duration.ofHours(1)), NOW.minus(Duration.ofDays(1)));
+    }
 
     private void givenRoomExists() {
         when(roomRepository.findByIdForUpdate(ROOM_ID)).thenReturn(Optional.of(new Room("Blue", 6, null)));

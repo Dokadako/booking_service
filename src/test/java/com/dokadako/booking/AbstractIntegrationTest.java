@@ -1,5 +1,6 @@
 package com.dokadako.booking;
 
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -21,6 +22,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
+import com.dokadako.booking.booking.BookingStatus;
 import com.jayway.jsonpath.JsonPath;
 
 /**
@@ -111,6 +113,36 @@ public abstract class AbstractIntegrationTest {
                 .content(bookingJson(roomId, startsAt, endsAt)));
     }
 
+    /** Books through the API, expects 201 and returns the new booking's id. */
+    protected long createBooking(String token, long roomId, Instant startsAt, Instant endsAt) throws Exception {
+        String body = book(token, roomId, startsAt, endsAt)
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        return ((Number) JsonPath.read(body, "$.id")).longValue();
+    }
+
+    /** Sends a cancel request; the caller checks the response. */
+    protected ResultActions cancelBooking(String token, long bookingId) throws Exception {
+        return mockMvc.perform(delete("/api/bookings/{id}", bookingId)
+                .header(HttpHeaders.AUTHORIZATION, token));
+    }
+
+    /**
+     * Writes a booking straight to the database and returns its id. For states the API cannot
+     * create, such as a booking that has already started.
+     */
+    protected long insertBooking(String userEmail, long roomId, Instant startsAt, Instant endsAt,
+                                 BookingStatus status) {
+        return jdbcClient.sql("""
+                        INSERT INTO bookings (room_id, user_id, starts_at, ends_at, status, created_at)
+                        SELECT ?, id, ?, ?, ?, now() FROM users WHERE email = ?
+                        RETURNING id""")
+                .params(roomId, startsAt.atOffset(ZoneOffset.UTC), endsAt.atOffset(ZoneOffset.UTC),
+                        status.name(), userEmail)
+                .query(Long.class)
+                .single();
+    }
+
     protected static String bookingJson(long roomId, Instant startsAt, Instant endsAt) {
         return """
                 {"roomId": %d, "startsAt": "%s", "endsAt": "%s"}
@@ -133,6 +165,11 @@ public abstract class AbstractIntegrationTest {
      */
     protected static LocalDate bookableDay() {
         return LocalDate.now(ZoneOffset.UTC).plusDays(2);
+    }
+
+    /** Yesterday in UTC: every time of that day is in the past. */
+    protected static LocalDate pastDay() {
+        return LocalDate.now(ZoneOffset.UTC).minusDays(1);
     }
 
     /** A wall-clock time such as "10:00" on the given day, in UTC. */
