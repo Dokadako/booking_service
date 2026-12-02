@@ -28,6 +28,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -63,10 +64,17 @@ import com.jayway.jsonpath.JsonPath;
  *       {@link #forgetFailedLoginsFromMockMvcsAddress()} resets its count, so failures can never add up across
  *       tests until they block the logins of all tests that follow.</li>
  * </ul>
+ *
+ * <h2>Background work</h2>
+ * Some work runs after the response, on the application's task executor (e.g. a password reset request and its
+ * email). Wait for a result that must appear with Awaitility; to check that something did <em>not</em> happen,
+ * first wait until all background work has finished ({@link #awaitBackgroundTasksFinished()}), or the check could
+ * pass only because the work has not run yet.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
+@Import(BackgroundTasks.class)
 public abstract class AbstractIntegrationTest {
 
     protected static final String ADMIN_EMAIL = "admin@test.local";
@@ -142,6 +150,9 @@ public abstract class AbstractIntegrationTest {
     @Autowired
     private DataSource dataSource;
 
+    @Autowired
+    protected BackgroundTasks backgroundTasks;
+
     /** Runs the requests of {@link #sendInBackground}; a new one for every test. */
     private final ExecutorService background = Executors.newCachedThreadPool();
 
@@ -154,6 +165,11 @@ public abstract class AbstractIntegrationTest {
     @AfterEach
     void stopBackgroundRequests() {
         background.shutdownNow();
+    }
+
+    /** Waits until the application has finished all its background work, see "Background work" above. */
+    protected void awaitBackgroundTasksFinished() {
+        backgroundTasks.awaitAllFinished();
     }
 
     // --- client addresses ---

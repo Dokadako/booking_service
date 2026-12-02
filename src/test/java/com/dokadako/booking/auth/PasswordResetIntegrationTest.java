@@ -1,6 +1,7 @@
 package com.dokadako.booking.auth;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.awaitility.Awaitility.await;
 import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -34,9 +35,10 @@ import com.dokadako.booking.AbstractIntegrationTest;
 import com.dokadako.booking.MailpitContainer.Email;
 
 /**
- * Password reset by an emailed one-time link. The email is sent after the response, so tests wait for it to arrive
- * in Mailpit. Every test sends its requests from an address of its own, because reset emails are capped and logins
- * blocked per address (see "Client addresses" in AbstractIntegrationTest).
+ * Password reset by an emailed one-time link. A reset request is processed after the response, in the background
+ * (see "Background work" in AbstractIntegrationTest): tests wait for a link or an email that must come, and before
+ * checking that one did not come, they wait until all background work has finished. Every test sends its requests
+ * from an address of its own, because reset emails are capped and logins blocked per address (see "Client addresses").
  */
 class PasswordResetIntegrationTest extends AbstractIntegrationTest {
 
@@ -53,11 +55,11 @@ class PasswordResetIntegrationTest extends AbstractIntegrationTest {
     private static final String NO_CONTENT = HttpStatus.NO_CONTENT.toString();
     private static final String BAD_REQUEST = HttpStatus.BAD_REQUEST.toString();
 
-    /** Emails arrive here within milliseconds; the margin is for a slow machine. */
-    private static final Duration EMAIL_ARRIVES_WITHIN = Duration.ofSeconds(10);
+    /** Links and emails appear here within milliseconds; the margin is for a slow machine. */
+    private static final Duration DONE_WITHIN = Duration.ofSeconds(10);
 
-    /** How long a test watches for an email that must not come: many times what an email takes to arrive. */
-    private static final Duration NO_EMAIL_DURING = Duration.ofSeconds(1);
+    /** A request processed before it is answered would wait for a held lock until lock_timeout, 2 s in tests. */
+    private static final Duration ANSWERED_WITHIN = Duration.ofSeconds(1);
 
     @Autowired
     private PasswordResetProperties properties;
@@ -95,9 +97,10 @@ class PasswordResetIntegrationTest extends AbstractIntegrationTest {
 
         // then: the answer does not reveal which of the two is registered ...
         assertThat(answerForUnknown).isEqualTo(answerForRegistered);
-        // ... but only the registered account gets an email
-        awaitEmailsTo(registered, 1);
-        assertNoMoreEmailsThan(0, unknown);
+        // ... but once both requests have been processed, only the registered account has an email
+        awaitBackgroundTasksFinished();
+        assertThat(MAILPIT.emailsTo(registered)).as("emails to the registered account").hasSize(1);
+        assertThat(MAILPIT.emailsTo(unknown)).as("emails to the unknown one").isEmpty();
     }
 
     @Test
@@ -122,9 +125,10 @@ class PasswordResetIntegrationTest extends AbstractIntegrationTest {
         // when: a fourth, answered as always
         requestReset(email);
 
-        // then: neither a fourth link nor a fourth email
+        // then: once it has been processed, neither a fourth link nor a fourth email
+        awaitBackgroundTasksFinished();
         assertThat(linksStoredFor(email)).as("links stored").isEqualTo(3);
-        assertNoMoreEmailsThan(3, email);
+        assertThat(MAILPIT.emailsTo(email)).as("emails").hasSize(3);
     }
 
     @Test
@@ -158,9 +162,10 @@ class PasswordResetIntegrationTest extends AbstractIntegrationTest {
         // when: an eleventh account, from the same address
         requestReset(eleventh);
 
-        // then
+        // then: once it has been processed, no link and no email for it
+        awaitBackgroundTasksFinished();
         assertThat(linksStoredFor(eleventh)).as("links stored").isZero();
-        assertNoMoreEmailsThan(0, eleventh);
+        assertThat(MAILPIT.emailsTo(eleventh)).as("emails").isEmpty();
     }
 
     @ParameterizedTest(name = "\"{0}\"")
@@ -197,6 +202,7 @@ class PasswordResetIntegrationTest extends AbstractIntegrationTest {
         requestReset(email);
 
         // then
+        awaitLinksStoredFor(email, 1);
         assertThat(validityOfTheLinkOf(email)).isEqualTo(Duration.ofMinutes(10));
     }
 
@@ -393,33 +399,83 @@ class PasswordResetIntegrationTest extends AbstractIntegrationTest {
 
     @Test
     void shouldEmailAnAccountAtMostThreeTimesAnHourEvenWhenRequestsArriveAtOnce() throws Exception {
-        // given
+        // given: an account, asked for from four addresses, so that only the account has the requests in common
         String email = registerNewUser();
 
-        // when: four requests at once. Another transaction holds the account's row, so each request, after it has
-        // counted the account's recent links, waits to save its own; when all four wait, that transaction ends and
-        // all four go on at the same moment
+        // when: the four requests at once. Another transaction holds the account's row, which saving a link needs
+        // (foreign key): each request stops there at the latest, after it has counted the account's recent links.
+        // When all four are waiting, that transaction ends
         List<Future<Outcome>> requests = new ArrayList<>();
-        try (OpenTransaction accountHeld = lockTheAccountInOpenTransaction(email)) {
+        try (OpenTransaction accountHeld = lockTheAccountsInOpenTransaction(List.of(email))) {
             for (int i = 0; i < 4; i++) {
+                String clientAddress = uniqueAddress();
+                requests.add(sendInBackground(() -> postPasswordResetFrom(clientAddress, email)));
+            }
+            awaitConnectionsWaitingForALock("all four requests wait", 4);
+        }
+
+        // then: each is answered as always; once all have been processed, only three were sent a link
+        assertAllAccepted(requests);
+        awaitBackgroundTasksFinished();
+        assertThat(linksStoredFor(email)).as("links stored for the account").isEqualTo(3);
+        assertThat(MAILPIT.emailsTo(email)).as("emails to the account").hasSize(3);
+    }
+
+    @Test
+    void shouldEmailAtMostTenTimesAnHourForRequestsFromOneAddressEvenWhenTheyArriveAtOnce() throws Exception {
+        // given: nine links requested from this test's address in the last hour, and four other accounts
+        storeLinksRequestedFrom(address, 9);
+        List<String> fourAccounts = List.of(registerNewUser(), registerNewUser(), registerNewUser(), registerNewUser());
+
+        // when: a request for each of the four at once, from this address. Another transaction holds the accounts'
+        // rows, which saving a link needs (foreign key): each request stops there at the latest, after it has
+        // counted the address's recent links. When all four are waiting, that transaction ends
+        List<Future<Outcome>> requests = new ArrayList<>();
+        try (OpenTransaction accountsHeld = lockTheAccountsInOpenTransaction(fourAccounts)) {
+            for (String email : fourAccounts) {
                 requests.add(sendInBackground(() -> postPasswordReset(email)));
             }
             awaitConnectionsWaitingForALock("all four requests wait", 4);
         }
 
-        // then: each is answered as always, but only three links are stored, so only three emails sent
-        for (Future<Outcome> request : requests) {
-            assertThat(request.get(10, TimeUnit.SECONDS).status()).isEqualTo(ACCEPTED);
+        // then: each is answered as always; once all have been processed, only one of them was sent a link
+        assertAllAccepted(requests);
+        awaitBackgroundTasksFinished();
+        assertThat(linksRequestedFrom(address)).as("links requested from the address").isEqualTo(10);
+        assertThat(fourAccounts.stream().mapToInt(email -> MAILPIT.emailsTo(email).size()).sum())
+                .as("emails to the four accounts").isEqualTo(1);
+    }
+
+    // --- answering before the work is done ---
+
+    @Test
+    void shouldAnswerBeforeTheRequestHasBeenProcessed() throws Exception {
+        // given: another transaction holds the lock that processing a request from this address takes first
+        String email = registerNewUser();
+        try (OpenTransaction addressHeld = holdTheResetLockOf(address)) {
+
+            // when / then: answered at once ...
+            assertTimeoutPreemptively(ANSWERED_WITHIN, () -> requestReset(email));
+            // ... while the request still waits to be processed
+            awaitConnectionsWaitingForALock("the request waits for its address's lock", 1);
+            assertThat(backgroundTasks.unfinished()).as("unfinished background tasks").isPositive();
+            assertThat(linksStoredFor(email)).as("links stored so far").isZero();
         }
-        assertThat(linksStoredFor(email)).as("links stored, each of them emailed").isEqualTo(3);
+
+        // then: once the lock is free, the request is processed after all
+        awaitEmailsTo(email, 1);
     }
 
     // --- helpers: requests ---
 
     /** Sends a reset request from this test's address; the caller checks the response. */
     private ResultActions postPasswordReset(String email) throws Exception {
+        return postPasswordResetFrom(address, email);
+    }
+
+    private ResultActions postPasswordResetFrom(String clientAddress, String email) throws Exception {
         return mockMvc.perform(post("/api/auth/password-reset")
-                .with(from(address))
+                .with(from(clientAddress))
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
                         {"email": "%s"}
@@ -468,6 +524,12 @@ class PasswordResetIntegrationTest extends AbstractIntegrationTest {
                         """.formatted(token, newPassword)));
     }
 
+    private static void assertAllAccepted(List<Future<Outcome>> requests) throws Exception {
+        for (Future<Outcome> request : requests) {
+            assertThat(request.get(10, TimeUnit.SECONDS).status()).as("answer").isEqualTo(ACCEPTED);
+        }
+    }
+
     /** Fails 5 logins from the address, for an unknown account, and checks that its logins are refused now. */
     private void blockLoginsFrom(String clientAddress) throws Exception {
         failLoginsFrom(clientAddress, uniqueEmail(), 5);
@@ -480,19 +542,7 @@ class PasswordResetIntegrationTest extends AbstractIntegrationTest {
     /** Waits until exactly this many emails to the address have arrived; returns them, oldest first. */
     private List<Email> awaitEmailsTo(String email, int count) {
         return await("%d email(s) to %s".formatted(count, email))
-                .atMost(EMAIL_ARRIVES_WITHIN)
-                .until(() -> MAILPIT.emailsTo(email), hasSize(count));
-    }
-
-    /**
-     * Checks that the address has this many emails and gets no more while the test watches, which is many times
-     * longer than an email takes to arrive. Absence can only be watched for a while, so where the account exists,
-     * tests that expect no email also check that no link was stored: no email is sent without one.
-     */
-    private void assertNoMoreEmailsThan(int count, String email) {
-        await("no more than %d email(s) to %s".formatted(count, email))
-                .during(NO_EMAIL_DURING)
-                .atMost(NO_EMAIL_DURING.plusSeconds(1))
+                .atMost(DONE_WITHIN)
                 .until(() -> MAILPIT.emailsTo(email), hasSize(count));
     }
 
@@ -513,6 +563,35 @@ class PasswordResetIntegrationTest extends AbstractIntegrationTest {
                 .param(email)
                 .query(Long.class)
                 .single();
+    }
+
+    /** Waits until this many links are stored for the account; links are stored in the background. */
+    private void awaitLinksStoredFor(String email, long count) {
+        await("%d link(s) stored for %s".formatted(count, email))
+                .atMost(DONE_WITHIN)
+                .until(() -> linksStoredFor(email) == count);
+    }
+
+    /** The links requested from the address, for any account. */
+    private long linksRequestedFrom(String clientAddress) {
+        return jdbcClient.sql("SELECT COUNT(*) FROM password_reset_tokens WHERE requested_from_ip = ?")
+                .param(clientAddress)
+                .query(Long.class)
+                .single();
+    }
+
+    /** Stores links as if requested from the address a minute ago, all for one account of their own. */
+    private void storeLinksRequestedFrom(String clientAddress, int count) throws Exception {
+        String earlierAccount = registerNewUser();
+        jdbcClient.sql("""
+                        INSERT INTO password_reset_tokens
+                            (user_id, token_hash, requested_from_ip, created_at, expires_at)
+                        SELECT u.id, encode(sha256(gen_random_uuid()::text::bytea), 'hex'), ?,
+                               now() - INTERVAL '1 minute', now() + INTERVAL '9 minutes'
+                        FROM users u CROSS JOIN generate_series(1, ?)
+                        WHERE u.email = ?""")
+                .params(clientAddress, count, earlierAccount)
+                .update();
     }
 
     private String storedTokenHashOf(String email) {
@@ -571,11 +650,20 @@ class PasswordResetIntegrationTest extends AbstractIntegrationTest {
     }
 
     /**
-     * Holds the account's row lock. Saving a new link checks, with a lock of its own on that row, that the account
-     * exists (foreign key), so a reset request waits there: after it has counted the account's recent links.
+     * Holds the accounts' row locks. Saving a new link checks, with a lock of its own on the account's row, that the
+     * account exists (foreign key), so a reset request waits there: after it has counted the recent links.
      */
-    private OpenTransaction lockTheAccountInOpenTransaction(String email) throws SQLException {
-        return runInOpenTransaction("SELECT id FROM users WHERE email = ? FOR UPDATE", email);
+    private OpenTransaction lockTheAccountsInOpenTransaction(List<String> emails) throws SQLException {
+        return runInOpenTransaction("SELECT id FROM users WHERE email = ANY (?) FOR UPDATE",
+                (Object) emails.toArray(String[]::new));
+    }
+
+    /**
+     * Holds the advisory lock PasswordResetService.request takes first, on the requesting address (key 1 and the
+     * address's hashtext), until the returned transaction is closed.
+     */
+    private OpenTransaction holdTheResetLockOf(String clientAddress) throws SQLException {
+        return runInOpenTransaction("SELECT pg_advisory_xact_lock(1, hashtext(?))", clientAddress);
     }
 
     /** What PasswordResetService stores for a token, computed independently here. */

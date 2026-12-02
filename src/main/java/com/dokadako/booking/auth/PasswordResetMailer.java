@@ -43,8 +43,19 @@ class PasswordResetMailer {
         try {
             mailSender.send(message);
         } catch (MailException ex) {
-            // Neither the token nor the address is logged: the token would let log readers reset the password.
-            log.error("Could not send the password reset email to user {}", event.userId(), ex);
+            log.error("Could not send the password reset email to user {}: {}", event.userId(), causeChain(ex));
         }
+    }
+
+    /**
+     * Only the exception classes, e.g. "MailSendException <- SMTPAddressFailedException": their messages can quote
+     * the mail server's reply, which often names the recipient's address, and the failed message holds the token.
+     */
+    private static String causeChain(Throwable ex) {
+        StringBuilder chain = new StringBuilder(ex.getClass().getSimpleName());
+        for (Throwable cause = ex.getCause(); cause != null; cause = cause.getCause()) {
+            chain.append(" <- ").append(cause.getClass().getSimpleName());
+        }
+        return chain.toString();
     }
 }
