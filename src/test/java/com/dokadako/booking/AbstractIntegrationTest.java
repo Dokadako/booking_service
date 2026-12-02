@@ -19,10 +19,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.sql.DataSource;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -37,6 +39,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.MountableFile;
 
@@ -46,8 +49,20 @@ import com.jayway.jsonpath.JsonPath;
 /**
  * Base class for tests that run the whole application against a real PostgreSQL in Docker, set up as compose.yaml
  * sets it up: the application connects as a role that owns its database but is not a superuser, so every test also
- * shows that the application needs no more. The container is started once and shared by all test classes,
- * matching Spring's cached test context.
+ * shows that the application needs no more. Emails go to Mailpit, also in Docker, as with compose.yaml. The
+ * containers are started once and shared by all test classes, matching Spring's cached test context.
+ *
+ * <h2>Client addresses</h2>
+ * Failed logins are counted per client address and 5 in a row block it (LoginThrottle); password reset emails are
+ * capped per address too. MockMvc sends every request from {@value #MOCK_MVC_ADDRESS}, so:
+ * <ul>
+ *   <li>Tests that count failed logins, block an address or request password resets send those requests from an
+ *       address of their own: {@link #uniqueAddress()} with {@link #from(String)} or {@link #postLoginFrom}. What
+ *       they count is then only their own, whatever ran before, and they leave other tests alone.</li>
+ *   <li>Other tests keep MockMvc's address, and a wrong password or two in them is fine: before every test,
+ *       {@link #forgetFailedLoginsFromMockMvcsAddress()} resets its count, so failures can never add up across
+ *       tests until they block the logins of all tests that follow.</li>
+ * </ul>
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -56,6 +71,15 @@ public abstract class AbstractIntegrationTest {
 
     protected static final String ADMIN_EMAIL = "admin@test.local";
     protected static final String ADMIN_PASSWORD = "admin-password";
+
+    /** The password {@link #registerAndLogin} and {@link #registerNewUser} register with. */
+    protected static final String REGISTERED_PASSWORD = "password123";
+
+    /** Where MockMvc sends every request from, unless a test chooses another address with {@link #from}. */
+    protected static final String MOCK_MVC_ADDRESS = "127.0.0.1";
+
+    /** Hands out 10.0.0.1, 10.0.0.2, ...: the database is new in every test run, so no address has a history. */
+    private static final AtomicInteger ADDRESSES_HANDED_OUT = new AtomicInteger();
 
     /** lock_timeout is 2 s in application-test.yml: a request must be seen waiting well before it gives up. */
     private static final Duration SEEN_WAITING_WITHIN = Duration.ofSeconds(1);
@@ -76,8 +100,23 @@ public abstract class AbstractIntegrationTest {
             .withEnv("APP_DB_PASSWORD", APP_DB_PASSWORD)
             .withCopyFileToContainer(MountableFile.forHostPath("docker/postgres-init"), "/docker-entrypoint-initdb.d");
 
+    /**
+     * The image compose.yaml runs, axllent/mailpit:v1.34.1 pinned to the same digest, again without the tag.
+     * Copy a new digest from compose.yaml here in the same change, as for PostgreSQL.
+     */
+    private static final String MAILPIT_IMAGE =
+            "axllent/mailpit@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d";
+
+    /**
+     * Catches every email the application sends. Tests read the emails to an address with
+     * {@code MAILPIT.emailsTo(email)}; every test registers emails of its own ({@link #uniqueEmail()}), so it sees
+     * only its own emails, even while emails of an earlier test are still arriving. So the mailbox is never emptied.
+     */
+    protected static final MailpitContainer MAILPIT = new MailpitContainer(MAILPIT_IMAGE);
+
     static {
         POSTGRES.start();
+        MAILPIT.start();
     }
 
     @DynamicPropertySource
@@ -86,6 +125,12 @@ public abstract class AbstractIntegrationTest {
                 POSTGRES.getHost(), POSTGRES.getMappedPort(PostgreSQLContainer.POSTGRESQL_PORT), APP_ROLE));
         registry.add("spring.datasource.username", () -> APP_ROLE);
         registry.add("spring.datasource.password", () -> APP_DB_PASSWORD);
+    }
+
+    @DynamicPropertySource
+    static void sendEmailsToMailpit(DynamicPropertyRegistry registry) {
+        registry.add("spring.mail.host", MAILPIT::getHost);
+        registry.add("spring.mail.port", MAILPIT::getSmtpPort);
     }
 
     @Autowired
@@ -100,18 +145,57 @@ public abstract class AbstractIntegrationTest {
     /** Runs the requests of {@link #sendInBackground}; a new one for every test. */
     private final ExecutorService background = Executors.newCachedThreadPool();
 
+    /** See "Client addresses" above: every test starts with no failed logins counted for MockMvc's address. */
+    @BeforeEach
+    void forgetFailedLoginsFromMockMvcsAddress() {
+        jdbcClient.sql("DELETE FROM failed_logins WHERE ip = ?").param(MOCK_MVC_ADDRESS).update();
+    }
+
     @AfterEach
     void stopBackgroundRequests() {
         background.shutdownNow();
     }
 
+    // --- client addresses ---
+
+    /** A client address no other request of this test run has come from, such as "10.0.0.7". */
+    protected static String uniqueAddress() {
+        int n = ADDRESSES_HANDED_OUT.incrementAndGet();
+        return "10.%d.%d.%d".formatted(n >> 16 & 0xFF, n >> 8 & 0xFF, n & 0xFF);
+    }
+
+    /**
+     * Sends a MockMvc request from this client address instead of {@value #MOCK_MVC_ADDRESS}, as a request from
+     * another machine would arrive, e.g. {@code post("/api/auth/password-reset").with(from(address))}.
+     */
+    protected static RequestPostProcessor from(String clientAddress) {
+        return request -> {
+            request.setRemoteAddr(clientAddress);
+            return request;
+        };
+    }
+
     // --- users and rooms ---
 
-    /** Sends a login request; the caller checks the response. */
+    /** Sends a login request from MockMvc's address; the caller checks the response. */
     protected ResultActions postLogin(String email, String password) throws Exception {
+        return postLoginFrom(MOCK_MVC_ADDRESS, email, password);
+    }
+
+    /** Sends a login request from the given client address; the caller checks the response. */
+    protected ResultActions postLoginFrom(String clientAddress, String email, String password) throws Exception {
         return mockMvc.perform(post("/api/auth/login")
+                .with(from(clientAddress))
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(credentialsJson(email, password)));
+    }
+
+    /** Sends this many logins with a wrong password from the address, and expects each to be answered 401. */
+    protected void failLoginsFrom(String clientAddress, String email, int times) throws Exception {
+        for (int i = 0; i < times; i++) {
+            postLoginFrom(clientAddress, email, "wrong-password")
+                    .andExpect(status().isUnauthorized());
+        }
     }
 
     /** Logs in, expects 200 and returns the "Bearer ..." value for the Authorization header. */
@@ -129,12 +213,19 @@ public abstract class AbstractIntegrationTest {
                 .content(credentialsJson(email, password)));
     }
 
-    /** Registers with the password "password123", expects 201 and returns the "Bearer ..." value. */
+    /** Registers with {@link #REGISTERED_PASSWORD}, expects 201 and returns the "Bearer ..." value. */
     protected String registerAndLogin(String email) throws Exception {
-        String body = postRegistration(email, "password123")
+        String body = postRegistration(email, REGISTERED_PASSWORD)
                 .andExpect(status().isCreated())
                 .andReturn().getResponse().getContentAsString();
         return "Bearer " + JsonPath.read(body, "$.accessToken");
+    }
+
+    /** Registers a user with a new email and {@link #REGISTERED_PASSWORD}; returns the email. */
+    protected String registerNewUser() throws Exception {
+        String email = uniqueEmail();
+        registerAndLogin(email);
+        return email;
     }
 
     private static String credentialsJson(String email, String password) {
@@ -369,7 +460,8 @@ public abstract class AbstractIntegrationTest {
         }
     }
 
-    private void awaitConnectionsWaitingForALock(String alias, int count) {
+    /** Waits until this many connections of the application wait for a lock, e.g. one an OpenTransaction holds. */
+    protected void awaitConnectionsWaitingForALock(String alias, int count) {
         await(alias).atMost(SEEN_WAITING_WITHIN).until(() -> connectionsWaitingForALock() == count);
     }
 

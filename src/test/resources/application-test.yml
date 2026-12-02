@@ -16,3 +16,6 @@ spring:
     hikari:
       # shorter than production, so a test of a lock wait does not take long
       connection-init-sql: SET lock_timeout = '2s'
+      # more than production's 10: a race test has 10 requests wait for one lock at the same moment, each holding
+      # a connection, while the test itself holds that lock and checks who waits, on connections of its own
+      maximum-pool-size: 20

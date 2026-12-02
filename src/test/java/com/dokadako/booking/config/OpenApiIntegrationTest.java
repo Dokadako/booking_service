@@ -20,6 +20,8 @@ class OpenApiIntegrationTest extends AbstractIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.paths['/api/auth/login'].post.security").value(empty()))
                 .andExpect(jsonPath("$.paths['/api/auth/register'].post.security").value(empty()))
+                .andExpect(jsonPath("$.paths['/api/auth/password-reset'].post.security").value(empty()))
+                .andExpect(jsonPath("$.paths['/api/auth/password-reset/confirm'].post.security").value(empty()))
                 .andExpect(jsonPath("$.security").value(not(empty())));
     }
 
