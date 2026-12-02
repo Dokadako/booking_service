@@ -49,10 +49,12 @@ class AuthIntegrationTest extends AbstractIntegrationTest {
     @ParameterizedTest(name = "{0}")
     @MethodSource("passwordsOfAtMost72CharactersButMoreThan72Bytes")
     void shouldRejectPasswordOfMoreThan72Bytes(String description, String password) throws Exception {
-        // they pass the 72-character size check, but BCrypt would read only their first 72 bytes
+        // BCrypt reads at most 72 bytes: Spring Security's encoder refuses to hash a longer password, and when
+        // checking one it ignores everything after byte 72. The limit is in bytes, not characters.
         postRegistration(uniqueEmail(), password)
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.detail").value("Password must be at most 72 bytes"));
+                .andExpect(jsonPath("$.detail").value("Validation failed"))
+                .andExpect(jsonPath("$.errors.password").value("must be at most 72 bytes"));
     }
 
     static Stream<Arguments> passwordsOfAtMost72CharactersButMoreThan72Bytes() {
@@ -104,23 +106,27 @@ class AuthIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void shouldCheckCredentialsWhenLoginFieldsAreExactly255Characters() throws Exception {
-        // the size limits let them through, so the answer is the usual 401, not 400
+    void shouldNotRejectLoginFieldsOfExactly255CharactersAsInvalidInput() throws Exception {
+        // within the size limits, so not a 400; such a password can never be right, so the usual 401
         postLogin("a".repeat(255), "a".repeat(255))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.detail").value("Invalid email or password"));
     }
 
     @Test
-    void shouldAnswerWrongPasswordWhenTheLoginPasswordIsLongerThanBCryptAccepts() throws Exception {
-        // given: a registered user, and a password that passes the 255-character limit but has over 72 bytes
+    void shouldRejectTheRegisteredPasswordFollowedByMoreCharacters() throws Exception {
+        // given: a password of exactly 72 bytes, all that BCrypt reads
         String email = uniqueEmail();
-        registerAndLogin(email);
+        String password = "a".repeat(72);
+        postRegistration(email, password)
+                .andExpect(status().isCreated());
 
-        // when / then: 401 like any wrong password, not a 500 from BCrypt
-        postLogin(email, "a".repeat(255))
+        // when / then: BCrypt alone would ignore the 73rd byte and let this one in
+        postLogin(email, password + "x")
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.detail").value("Invalid email or password"));
+        // and the password itself still works
+        login(email, password);
     }
 
     // --- tokens ---

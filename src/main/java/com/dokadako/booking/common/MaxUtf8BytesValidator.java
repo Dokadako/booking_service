@@ -5,7 +5,8 @@ import java.nio.charset.StandardCharsets;
 import jakarta.validation.ConstraintValidator;
 import jakarta.validation.ConstraintValidatorContext;
 
-class MaxUtf8BytesValidator implements ConstraintValidator<MaxUtf8Bytes, String> {
+/** Public so that any Bean Validation provider can create it, not only Spring's validator factory. */
+public class MaxUtf8BytesValidator implements ConstraintValidator<MaxUtf8Bytes, String> {
 
     private int maxBytes;
 

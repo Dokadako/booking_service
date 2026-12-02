@@ -14,10 +14,11 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.mock.env.MockEnvironment;
 
 /**
- * The API docs map every endpoint, so they must be off unless API_DOCS_ENABLED=true. The test profile turns them
- * on, so instead of starting another application context this reads the real application.yml and resolves its
- * placeholders as the application would. The property names are springdoc's own constants, the ones its
- * auto-configuration checks: if springdoc renamed them, application.yml would no longer set them and this fails.
+ * The API docs map every endpoint, so they and Swagger UI must be off unless API_DOCS_ENABLED=true. The test
+ * profile turns the API docs on (not Swagger UI) for OpenApiIntegrationTest, so instead of starting another
+ * application context this reads the real application.yml and resolves its placeholders as the application would.
+ * The property names are springdoc's own constants, the ones its auto-configuration checks: if springdoc renamed
+ * them, application.yml would no longer set them and this fails.
  */
 class ApiDocsSettingsTest {
 

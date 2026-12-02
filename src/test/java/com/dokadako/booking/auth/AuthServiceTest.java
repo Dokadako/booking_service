@@ -6,7 +6,9 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.time.Clock;
@@ -17,9 +19,11 @@ import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.authentication.BadCredentialsException;
+import org.springframework.security.crypto.factory.PasswordEncoderFactories;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
 import com.dokadako.booking.user.Role;
@@ -29,7 +33,7 @@ import com.dokadako.booking.user.UserRepository;
 /**
  * Login must not reveal which emails are registered: an unknown email costs a password check like a known one
  * and fails with the same error as a wrong password. Response times are not measured here, because such a test
- * would be flaky; it is enough that both paths call the encoder.
+ * would be flaky; it is enough that both paths call the encoder, with hashes of the same algorithm and cost.
  */
 @ExtendWith(MockitoExtension.class)
 class AuthServiceTest {
@@ -110,6 +114,36 @@ class AuthServiceTest {
     }
 
     @Test
+    void shouldMakeTheDummyHashWithTheSameAlgorithmAndCostAsRealHashes() {
+        // given: the application's encoder instead of the mock, and a hash as registration stores it
+        PasswordEncoder applicationsEncoder = spy(PasswordEncoderFactories.createDelegatingPasswordEncoder());
+        AuthService service = new AuthService(userRepository, applicationsEncoder, tokenService,
+                Clock.fixed(NOW, ZoneOffset.UTC));
+        String realHash = applicationsEncoder.encode(PASSWORD);
+        givenNoUserWith(UNKNOWN_EMAIL);
+
+        // when
+        catchThrowable(() -> service.login(loginRequest(UNKNOWN_EMAIL, PASSWORD)));
+
+        // then: checking the dummy hash takes as long as checking a real one, e.g. both "{bcrypt}$2a$10$..."
+        assertThat(algorithmAndCost(hashCheckedBy(applicationsEncoder))).isEqualTo(algorithmAndCost(realHash));
+    }
+
+    @Test
+    void shouldRejectPasswordOfMoreThan72BytesBeforeLookingUpTheEmail() {
+        // given: no stored password is longer, and BCrypt would ignore everything after byte 72
+        String tooLong = "a".repeat(73);
+
+        // when / then
+        assertThatThrownBy(() -> authService.login(loginRequest(KNOWN_EMAIL, tooLong)))
+                .isExactlyInstanceOf(BadCredentialsException.class)
+                .hasMessage(INVALID_CREDENTIALS);
+        // before the lookup, so the answer takes as long whether or not the email exists
+        verifyNoInteractions(userRepository);
+        verify(passwordEncoder, never()).matches(any(), any());
+    }
+
+    @Test
     void shouldIssueTokenWhenThePasswordMatches() {
         // given
         User user = givenUserWith(KNOWN_EMAIL);
@@ -138,5 +172,17 @@ class AuthServiceTest {
 
     private static AuthDtos.LoginRequest loginRequest(String email, String password) {
         return new AuthDtos.LoginRequest(email, password);
+    }
+
+    /** The hash the encoder checked a password against. */
+    private static String hashCheckedBy(PasswordEncoder encoder) {
+        ArgumentCaptor<String> hash = ArgumentCaptor.forClass(String.class);
+        verify(encoder).matches(any(), hash.capture());
+        return hash.getValue();
+    }
+
+    /** "{bcrypt}$2a$10$" of "{bcrypt}$2a$10$<salt and hash>": the encoder's id, BCrypt's version and the cost. */
+    private static String algorithmAndCost(String hash) {
+        return hash.substring(0, hash.lastIndexOf('$') + 1);
     }
 }
