@@ -40,7 +40,7 @@ class PasswordResetMailerTest {
     @Test
     void shouldEmailTheLinkWithTheTokenToTheAccount() {
         // when
-        mailerWithLinksValidFor(Duration.ofMinutes(10)).send(new PasswordResetRequested(EMAIL, TOKEN));
+        mailerWithLinksValidFor(Duration.ofMinutes(10)).send(new PasswordResetRequested(42L, EMAIL, TOKEN));
 
         // then
         SimpleMailMessage email = sentEmail();
@@ -55,7 +55,7 @@ class PasswordResetMailerTest {
         PasswordResetMailer mailer = mailerWithLinksValidFor(Duration.ofMinutes(15));
 
         // when
-        mailer.send(new PasswordResetRequested(EMAIL, TOKEN));
+        mailer.send(new PasswordResetRequested(42L, EMAIL, TOKEN));
 
         // then
         assertThat(sentEmail().getText()).contains("within 15 minutes");
@@ -68,7 +68,7 @@ class PasswordResetMailerTest {
         PasswordResetMailer mailer = mailerWithLinksValidFor(Duration.ofMinutes(10));
 
         // when: on the async executor's thread, where nobody would catch it
-        assertThatCode(() -> mailer.send(new PasswordResetRequested(EMAIL, TOKEN)))
+        assertThatCode(() -> mailer.send(new PasswordResetRequested(42L, EMAIL, TOKEN)))
                 .doesNotThrowAnyException();
 
         // then: anyone who can read the logs could use the token
