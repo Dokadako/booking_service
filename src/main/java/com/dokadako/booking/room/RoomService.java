@@ -37,7 +37,7 @@ class RoomService {
 
     @Transactional(readOnly = true)
     Page<RoomDtos.RoomResponse> findAll(Pageable pageable) {
-        return roomRepository.findAllActive(PageRequests.withAllowedSort(pageable, SORTABLE_FIELDS))
+        return roomRepository.findAllActive(PageRequests.validated(pageable, SORTABLE_FIELDS))
                 .map(RoomDtos.RoomResponse::from);
     }
 

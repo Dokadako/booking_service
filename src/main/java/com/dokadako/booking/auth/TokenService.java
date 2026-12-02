@@ -31,7 +31,7 @@ class TokenService {
     AuthDtos.TokenResponse issue(User user) {
         Instant now = Instant.now(clock);
         JwtClaimsSet claims = JwtClaimsSet.builder()
-                .issuer("booking-service")
+                .issuer(JwtProperties.ISSUER)
                 .issuedAt(now)
                 .expiresAt(now.plus(properties.ttl()))
                 .subject(user.getId().toString())

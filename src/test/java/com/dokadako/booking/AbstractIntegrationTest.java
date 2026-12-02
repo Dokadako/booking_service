@@ -25,24 +25,29 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.testcontainers.utility.MountableFile;
 
 import com.dokadako.booking.booking.BookingStatus;
 import com.jayway.jsonpath.JsonPath;
 
 /**
- * Base class for tests that run the whole application against a real PostgreSQL in Docker.
- * The container is started once and shared by all test classes, matching Spring's cached test context.
+ * Base class for tests that run the whole application against a real PostgreSQL in Docker, set up as compose.yaml
+ * sets it up: the application connects as a role that owns its database but is not a superuser, so every test also
+ * shows that the application needs no more. The container is started once and shared by all test classes,
+ * matching Spring's cached test context.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -55,11 +60,32 @@ public abstract class AbstractIntegrationTest {
     /** lock_timeout is 2 s in application-test.yml: a request must be seen waiting well before it gives up. */
     private static final Duration SEEN_WAITING_WITHIN = Duration.ofSeconds(1);
 
-    @ServiceConnection
-    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:17-alpine");
+    /**
+     * The image compose.yaml runs, postgres:17-alpine pinned to the same digest. Testcontainers accepts a digest
+     * only without the tag. Dependabot updates only compose.yaml: copy its new digest here in the same change.
+     */
+    private static final String POSTGRES_IMAGE =
+            "postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73";
+
+    /** The role, and its database, that docker/postgres-init creates and the application connects as. */
+    private static final String APP_ROLE = "booking";
+    private static final String APP_DB_PASSWORD = "test-only-app-password";
+
+    /** Runs compose's init scripts on first start; the container's own superuser is used only by them. */
+    private static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(POSTGRES_IMAGE)
+            .withEnv("APP_DB_PASSWORD", APP_DB_PASSWORD)
+            .withCopyFileToContainer(MountableFile.forHostPath("docker/postgres-init"), "/docker-entrypoint-initdb.d");
 
     static {
         POSTGRES.start();
+    }
+
+    @DynamicPropertySource
+    static void connectAsTheApplicationsRole(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", () -> "jdbc:postgresql://%s:%d/%s".formatted(
+                POSTGRES.getHost(), POSTGRES.getMappedPort(PostgreSQLContainer.POSTGRESQL_PORT), APP_ROLE));
+        registry.add("spring.datasource.username", () -> APP_ROLE);
+        registry.add("spring.datasource.password", () -> APP_DB_PASSWORD);
     }
 
     @Autowired
@@ -81,26 +107,40 @@ public abstract class AbstractIntegrationTest {
 
     // --- users and rooms ---
 
+    /** Sends a login request; the caller checks the response. */
+    protected ResultActions postLogin(String email, String password) throws Exception {
+        return mockMvc.perform(post("/api/auth/login")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(credentialsJson(email, password)));
+    }
+
+    /** Logs in, expects 200 and returns the "Bearer ..." value for the Authorization header. */
     protected String login(String email, String password) throws Exception {
-        String body = mockMvc.perform(post("/api/auth/login")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email": "%s", "password": "%s"}
-                                """.formatted(email, password)))
+        String body = postLogin(email, password)
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString();
         return "Bearer " + JsonPath.read(body, "$.accessToken");
     }
 
+    /** Sends a registration request; the caller checks the response. */
+    protected ResultActions postRegistration(String email, String password) throws Exception {
+        return mockMvc.perform(post("/api/auth/register")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(credentialsJson(email, password)));
+    }
+
+    /** Registers with the password "password123", expects 201 and returns the "Bearer ..." value. */
     protected String registerAndLogin(String email) throws Exception {
-        String body = mockMvc.perform(post("/api/auth/register")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email": "%s", "password": "password123"}
-                                """.formatted(email)))
+        String body = postRegistration(email, "password123")
                 .andExpect(status().isCreated())
                 .andReturn().getResponse().getContentAsString();
         return "Bearer " + JsonPath.read(body, "$.accessToken");
+    }
+
+    private static String credentialsJson(String email, String password) {
+        return """
+                {"email": "%s", "password": "%s"}
+                """.formatted(email, password);
     }
 
     protected String adminToken() throws Exception {
@@ -202,6 +242,11 @@ public abstract class AbstractIntegrationTest {
                 .param(roomId)
                 .query(Long.class)
                 .single();
+    }
+
+    /** Connections as the container's superuser, the one the init scripts run as; never the application's. */
+    protected static DataSource superuserDataSource() {
+        return new DriverManagerDataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
     }
 
     // --- reading responses ---

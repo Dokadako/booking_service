@@ -18,7 +18,7 @@ class PageRequestsTest {
     void shouldMapApiFieldToEntityPropertyAndAddIdTiebreaker() {
         Pageable pageable = PageRequest.of(2, 10, Sort.by(Sort.Direction.DESC, "roomName"));
 
-        Pageable result = PageRequests.withAllowedSort(pageable, ALLOWED);
+        Pageable result = PageRequests.validated(pageable, ALLOWED);
 
         assertThat(result.getPageNumber()).isEqualTo(2);
         assertThat(result.getPageSize()).isEqualTo(10);
@@ -27,7 +27,7 @@ class PageRequestsTest {
 
     @Test
     void shouldSortByIdWhenClientGaveNoSort() {
-        Pageable result = PageRequests.withAllowedSort(PageRequest.of(0, 20), ALLOWED);
+        Pageable result = PageRequests.validated(PageRequest.of(0, 20), ALLOWED);
 
         assertThat(result.getSort()).containsExactly(Sort.Order.asc("id"));
     }
@@ -36,7 +36,7 @@ class PageRequestsTest {
     void shouldNotAddSecondIdOrderWhenClientAlreadySortsById() {
         Pageable pageable = PageRequest.of(0, 20, Sort.by(Sort.Direction.DESC, "id"));
 
-        Pageable result = PageRequests.withAllowedSort(pageable, Map.of("id", "id"));
+        Pageable result = PageRequests.validated(pageable, Map.of("id", "id"));
 
         assertThat(result.getSort()).containsExactly(Sort.Order.desc("id"));
     }
@@ -45,8 +45,31 @@ class PageRequestsTest {
     void shouldRejectFieldThatIsNotAllowed() {
         Pageable pageable = PageRequest.of(0, 20, Sort.by("user.passwordHash"));
 
-        assertThatThrownBy(() -> PageRequests.withAllowedSort(pageable, ALLOWED))
+        assertThatThrownBy(() -> PageRequests.validated(pageable, ALLOWED))
                 .isInstanceOf(BadRequestException.class)
                 .hasMessage("Unknown sort property 'user.passwordHash'");
+    }
+
+    @Test
+    void shouldRejectPageWhoseOffsetDoesNotFitInAnInt() {
+        // given: offset = page × size = 2 × Integer.MAX_VALUE
+        Pageable pageable = PageRequest.of(Integer.MAX_VALUE, 2);
+
+        // when / then
+        assertThatThrownBy(() -> PageRequests.validated(pageable, ALLOWED))
+                .isInstanceOf(BadRequestException.class)
+                .hasMessage("Page number is too large");
+    }
+
+    @Test
+    void shouldAcceptPageWhoseOffsetIsExactlyIntegerMaxValue() {
+        // given: offset = Integer.MAX_VALUE × 1
+        Pageable pageable = PageRequest.of(Integer.MAX_VALUE, 1);
+
+        // when
+        Pageable result = PageRequests.validated(pageable, ALLOWED);
+
+        // then
+        assertThat(result.getOffset()).isEqualTo(Integer.MAX_VALUE);
     }
 }

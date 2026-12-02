@@ -39,7 +39,13 @@ Two bookings of the same room must not overlap: `a.start < b.end AND b.start < a
   pool, a cap on concurrent bookings per room, or a shorter `lock_timeout`.
 - V4 builds its exclusion constraint under an exclusive lock (14 s on 520k rows, cannot be `CONCURRENTLY`):
   plan the deploy before the table is large.
-- Rate limiting on `/api/auth/login`.
+- Login protection (in progress): after 3 wrong passwords the account is locked until its owner resets the
+  password through an emailed link.
+- Registration answers `409 Email is already registered`, which reveals that an account exists. Fix together
+  with email verification (answer the same way either way and send an email).
+- Per-user booking limits (how many and how far ahead): depends on who the service is for; to be decided.
+- Tokens cannot be revoked: a demoted admin keeps admin rights until the token expires (max 24 h). If that is
+  not acceptable, check the role in the database for admin actions.
 - Scheduled job that marks finished bookings, with a test using a fixed `Clock`.
 - Notifications on booking via an outbox table and a scheduled publisher (later: Kafka).
-- Deploy (Render / Fly.io) and put the live Swagger link in the README.
+- Deploy (Render / Fly.io) and put the live URL in the README. Keep API docs off there, or protect them.
