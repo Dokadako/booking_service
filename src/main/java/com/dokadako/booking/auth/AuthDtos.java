@@ -28,4 +28,17 @@ final class AuthDtos {
 
     record TokenResponse(String accessToken, String tokenType, long expiresIn) {
     }
+
+    record PasswordResetRequest(
+            @NotBlank @Email @Size(max = 255) String email) {
+    }
+
+    /** The token from the emailed link (43 characters) and the new password, with the same rules as registration. */
+    record PasswordResetConfirmation(
+            @NotBlank @Size(max = 100) String token,
+            @NotBlank @Size(min = 8) @MaxUtf8Bytes(Passwords.MAX_BYTES) String newPassword) {
+    }
+
+    record MessageResponse(String message) {
+    }
 }

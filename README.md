@@ -25,6 +25,7 @@ docker compose up --build
 ```
 - API: http://localhost:8080
 - Swagger UI: http://localhost:8080/swagger-ui.html (enabled by `compose.yaml` for local development only)
+- Emails sent by the app (password reset): http://localhost:8025 (Mailpit, local development only)
 - PostgreSQL from this machine: `localhost:5432` (role `booking`). If compose reports *port 5432 is already
   allocated / address already in use*, another PostgreSQL is running there: stop it, or set `DB_HOST_PORT=5433`
   in `.env`.
@@ -43,7 +44,9 @@ Integration tests start a real PostgreSQL with Testcontainers, so Docker must be
 | Method | Path | Access |
 |---|---|---|
 | POST | `/api/auth/register` | public |
-| POST | `/api/auth/login` | public |
+| POST | `/api/auth/login` | public; `429` after 5 failed attempts from the same IP address |
+| POST | `/api/auth/password-reset` | public; always `202`, emails a link if the account exists |
+| POST | `/api/auth/password-reset/confirm` | public; token from the link + new password |
 | GET | `/api/rooms`, `/api/rooms/{id}` | authenticated |
 | POST, PUT | `/api/rooms`, `/api/rooms/{id}` | ADMIN |
 | DELETE | `/api/rooms/{id}` — deactivates the room; `409` with `bookingIds` while bookings that have not started remain | ADMIN |
@@ -96,6 +99,25 @@ Rules and costs:
 
 `BookingOverlapIntegrationTest` covers every way two ranges can overlap and races 10 requests for 150 rounds.
 
+## Login protection and password reset
+
+- **Failed logins are counted per IP address**, never per account: guessing someone's password cannot lock
+  them out. After 5 failures in a row from one address, every login from it is refused with `429` — even with
+  the right password, and before BCrypt runs, so guessing also costs no CPU. A successful login resets the count.
+- **The only way to unblock is a password reset**: `POST /api/auth/password-reset` emails a one-time link,
+  valid for 10 minutes. Completing it changes the password and unblocks the address the reset was requested
+  from. The answer is the same whether or not the email is registered, and the email is sent after the
+  response, so its timing does not reveal it either. At most 3 emails per account and 10 per address per hour.
+- **Only a SHA-256 hash of the link's token is stored**; the token exists only in the email. A fast hash is
+  enough because the token is 256 random bits, not a password a person chose.
+- **Known trade-off:** users behind one shared address (a campus network, a dormitory) share the count, so one
+  person's 5 wrong guesses block login for all of them until someone resets a password.
+- Behind a reverse proxy, set `FORWARD_HEADERS_STRATEGY=framework` so the real client address is used. Without
+  a proxy keep the default `none`, or clients could send a fake `X-Forwarded-For` and dodge the limit.
+- Mail: `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_SMTP_AUTH`, `MAIL_STARTTLS`, `MAIL_FROM`;
+  `PASSWORD_RESET_URL` is the frontend page that receives `?token=...`. Until there is a frontend, copy the
+  token from the email in Mailpit and call the confirm endpoint from Swagger.
+
 ## Security notes
 - **Passwords:** BCrypt, at most 72 bytes (see `Passwords`: BCrypt would ignore the rest). Login gives the same
   error and takes the same time for an unknown email and a wrong password, so it does not reveal which emails
@@ -115,5 +137,5 @@ Rules and costs:
 - **API docs** are off unless `API_DOCS_ENABLED=true`.
 - **Supply chain:** CI has read-only permissions; actions, Docker images and the Maven download are pinned by
   SHA/digest/checksum, and Dependabot proposes updates weekly.
-- **Known gaps** (see [docs/TASKS.md](docs/TASKS.md)): no limit on login attempts yet, registration reveals
-  whether an email is taken, no per-user booking limits.
+- **Known gaps** (see [docs/TASKS.md](docs/TASKS.md)): registration reveals whether an email is taken; no
+  per-user booking limits.

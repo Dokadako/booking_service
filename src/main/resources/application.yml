@@ -1,3 +1,9 @@
+server:
+  # Behind a reverse proxy (Render, Fly.io, nginx) set FORWARD_HEADERS_STRATEGY=framework, so the client's address
+  # is read from X-Forwarded-For. Without a proxy keep "none": clients could otherwise send a fake address and
+  # dodge the login limit.
+  forward-headers-strategy: ${FORWARD_HEADERS_STRATEGY:none}
+
 spring:
   application:
     name: booking-service
@@ -8,6 +14,14 @@ spring:
     hikari:
       # Give up waiting for a row lock instead of holding a pool connection forever.
       connection-init-sql: SET lock_timeout = '${DB_LOCK_TIMEOUT:5s}'
+  mail:
+    host: ${MAIL_HOST:localhost}
+    port: ${MAIL_PORT:1025}
+    username: ${MAIL_USERNAME:}
+    password: ${MAIL_PASSWORD:}
+    properties:
+      mail.smtp.auth: ${MAIL_SMTP_AUTH:false}
+      mail.smtp.starttls.enable: ${MAIL_STARTTLS:false}
   jpa:
     hibernate:
       ddl-auto: validate
@@ -19,6 +33,11 @@ spring:
         serialization-mode: via-dto
 
 app:
+  password-reset:
+    # The page that reads ?token=... and calls POST /api/auth/password-reset/confirm (a frontend).
+    url: ${PASSWORD_RESET_URL:http://localhost:3000/reset-password}
+    ttl: 10m
+    mail-from: ${MAIL_FROM:no-reply@booking.local}
   jwt:
     secret: ${JWT_SECRET:}
     ttl: ${JWT_TTL:1h}
@@ -34,6 +53,10 @@ springdoc:
     enabled: ${API_DOCS_ENABLED:false}
 
 management:
+  health:
+    mail:
+      # A mail outage must not mark the whole service as down (and get it restarted); only reset emails wait.
+      enabled: false
   endpoints:
     web:
       exposure:

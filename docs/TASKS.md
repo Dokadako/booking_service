@@ -39,8 +39,9 @@ Two bookings of the same room must not overlap: `a.start < b.end AND b.start < a
   pool, a cap on concurrent bookings per room, or a shorter `lock_timeout`.
 - V4 builds its exclusion constraint under an exclusive lock (14 s on 520k rows, cannot be `CONCURRENTLY`):
   plan the deploy before the table is large.
-- Login protection (in progress): after 3 wrong passwords the account is locked until its owner resets the
-  password through an emailed link.
+- Login protection ✅: after 5 failed logins from an IP address, logins from it are refused until a password
+  reset requested from it is completed (emailed one-time link, 10 minutes). Decided: per IP only, no account
+  lockout; users behind one shared address share the count (see README).
 - Registration answers `409 Email is already registered`, which reveals that an account exists. Fix together
   with email verification (answer the same way either way and send an email).
 - Per-user booking limits (how many and how far ahead): depends on who the service is for; to be decided.

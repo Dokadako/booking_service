@@ -22,14 +22,16 @@ class AuthService {
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final TokenService tokenService;
+    private final LoginThrottle loginThrottle;
     private final Clock clock;
     private final String dummyPasswordHash;
 
     AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder,
-                TokenService tokenService, Clock clock) {
+                TokenService tokenService, LoginThrottle loginThrottle, Clock clock) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.tokenService = tokenService;
+        this.loginThrottle = loginThrottle;
         this.clock = clock;
         // Made by the same encoder as real hashes, so checking it takes the same time (same algorithm and cost).
         this.dummyPasswordHash = passwordEncoder.encode("not-a-real-password");
@@ -46,20 +48,31 @@ class AuthService {
         return tokenService.issue(user);
     }
 
-    /** Not transactional: no database connection is held while BCrypt runs (about 0.1 s per attempt). */
-    AuthDtos.TokenResponse login(AuthDtos.LoginRequest request) {
+    /**
+     * Not transactional: no database connection is held while BCrypt runs (about 0.1 s per attempt).
+     * A blocked address is refused before the password is checked, so it cannot keep guessing.
+     */
+    AuthDtos.TokenResponse login(AuthDtos.LoginRequest request, String clientIp) {
+        loginThrottle.checkNotBlocked(clientIp);
+        Optional<User> user = findUserWithPassword(request);
+        if (user.isEmpty()) {
+            loginThrottle.recordFailure(clientIp);
+            throw new BadCredentialsException("Invalid email or password");
+        }
+        loginThrottle.clearFailures(clientIp);
+        return tokenService.issue(user.get());
+    }
+
+    private Optional<User> findUserWithPassword(AuthDtos.LoginRequest request) {
         // No stored password is longer (see Passwords), and BCrypt would ignore the extra bytes.
         // Rejected before any lookup, so it takes the same time whether or not the email exists.
         if (!Passwords.fitsBCrypt(request.password())) {
-            throw new BadCredentialsException("Invalid email or password");
+            return Optional.empty();
         }
         Optional<User> user = userRepository.findByEmail(Emails.normalize(request.email()));
         // Check a password even for an unknown email, so the response time does not reveal which emails exist.
         String passwordHash = user.map(User::getPasswordHash).orElse(dummyPasswordHash);
         boolean passwordMatches = passwordEncoder.matches(request.password(), passwordHash);
-        if (user.isEmpty() || !passwordMatches) {
-            throw new BadCredentialsException("Invalid email or password");
-        }
-        return tokenService.issue(user.get());
+        return passwordMatches ? user : Optional.empty();
     }
 }
