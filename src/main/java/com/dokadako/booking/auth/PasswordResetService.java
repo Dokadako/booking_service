@@ -12,6 +12,8 @@ import java.util.HexFormat;
 import java.util.Optional;
 
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.scheduling.annotation.Async;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -36,41 +38,59 @@ class PasswordResetService {
 
     private static final SecureRandom RANDOM = new SecureRandom();
 
+    /** Keys of the PostgreSQL advisory locks taken in {@link #request}: one namespace per kind of key. */
+    private static final int ADDRESS_LOCK = 1;
+    private static final int ACCOUNT_LOCK = 2;
+
     private final UserRepository userRepository;
     private final PasswordResetTokenRepository tokenRepository;
     private final LoginThrottle loginThrottle;
     private final PasswordEncoder passwordEncoder;
     private final ApplicationEventPublisher events;
     private final PasswordResetProperties properties;
+    private final JdbcClient jdbcClient;
     private final Clock clock;
 
     PasswordResetService(UserRepository userRepository, PasswordResetTokenRepository tokenRepository,
                          LoginThrottle loginThrottle, PasswordEncoder passwordEncoder,
-                         ApplicationEventPublisher events, PasswordResetProperties properties, Clock clock) {
+                         ApplicationEventPublisher events, PasswordResetProperties properties,
+                         JdbcClient jdbcClient, Clock clock) {
         this.userRepository = userRepository;
         this.tokenRepository = tokenRepository;
         this.loginThrottle = loginThrottle;
         this.passwordEncoder = passwordEncoder;
         this.events = events;
         this.properties = properties;
+        this.jdbcClient = jdbcClient;
         this.clock = clock;
     }
 
     /**
-     * Creates a link and has it emailed, if the email is registered and the hourly caps allow. The caller answers
-     * the same way in every case, so the answer does not reveal whether the email is registered.
+     * Creates a link and has it emailed, if the email is registered and the hourly caps allow.
+     * <p>
+     * Runs in the background ({@code @Async}): the caller answers at once, the same way in every case, so neither
+     * the answer nor its timing reveals whether the email is registered (a registered one costs database writes).
      */
+    @Async
     @Transactional
-    void request(String email, String clientIp) {
+    public void request(String email, String clientIp) {
         Optional<User> user = userRepository.findByEmail(Emails.normalize(email));
-        if (user.isEmpty() || tooManyRecentEmails(user.get(), clientIp)) {
+        if (user.isEmpty()) {
+            return;
+        }
+        // Requests from the same address or for the same account wait here one after another, held until the
+        // transaction ends; without this, parallel requests all counted below the cap and all sent an email.
+        // The address is always locked first, so two requests can never wait for each other.
+        lock(ADDRESS_LOCK, clientIp);
+        lock(ACCOUNT_LOCK, user.get().getId().toString());
+        if (tooManyRecentEmails(user.get(), clientIp)) {
             return;
         }
         String token = newToken();
         Instant now = Instant.now(clock);
         tokenRepository.save(new PasswordResetToken(user.get(), sha256(token), clientIp, now,
                 now.plus(properties.ttl())));
-        events.publishEvent(new PasswordResetRequested(user.get().getEmail(), token));
+        events.publishEvent(new PasswordResetRequested(user.get().getId(), user.get().getEmail(), token));
     }
 
     @Transactional
@@ -82,6 +102,15 @@ class PasswordResetService {
         user.changePasswordHash(passwordEncoder.encode(newPassword));
         tokenRepository.useUpAllOpenLinks(user.getId(), now);
         loginThrottle.clearFailures(resetToken.getRequestedFromIp());
+    }
+
+    /** A transaction-scoped PostgreSQL advisory lock: a lock on a value rather than on a row. */
+    private void lock(int namespace, String key) {
+        jdbcClient.sql("select pg_advisory_xact_lock(:namespace, hashtext(:key))")
+                .param("namespace", namespace)
+                .param("key", key)
+                .query()
+                .singleRow();
     }
 
     private boolean tooManyRecentEmails(User user, String clientIp) {

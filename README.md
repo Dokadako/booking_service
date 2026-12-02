@@ -106,10 +106,14 @@ Rules and costs:
   the right password, and before BCrypt runs, so guessing also costs no CPU. A successful login resets the count.
 - **The only way to unblock is a password reset**: `POST /api/auth/password-reset` emails a one-time link,
   valid for 10 minutes. Completing it changes the password and unblocks the address the reset was requested
-  from. The answer is the same whether or not the email is registered, and the email is sent after the
-  response, so its timing does not reveal it either. At most 3 emails per account and 10 per address per hour.
+  from. The answer is the same whether or not the email is registered, and the request is processed in the
+  background after the answer, so its timing does not reveal it either. At most 3 emails per account and 10 per
+  address per hour; parallel requests wait on PostgreSQL advisory locks, so they cannot exceed the caps.
 - **Only a SHA-256 hash of the link's token is stored**; the token exists only in the email. A fast hash is
   enough because the token is 256 random bits, not a password a person chose.
+- **Known limitation:** someone with a registered account can lift their own address's block by resetting
+  their own password, then guess 5 more times. The email caps bound this (about 50 guesses per address per
+  hour); restricting sign-up to verified university emails will make extra accounts hard to get.
 - **Known trade-off:** users behind one shared address (a campus network, a dormitory) share the count, so one
   person's 5 wrong guesses block login for all of them until someone resets a password.
 - Behind a reverse proxy, set `FORWARD_HEADERS_STRATEGY=framework` so the real client address is used. Without

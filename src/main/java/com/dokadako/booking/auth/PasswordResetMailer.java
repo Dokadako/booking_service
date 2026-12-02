@@ -5,14 +5,13 @@ import org.slf4j.LoggerFactory;
 import org.springframework.mail.MailException;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
-import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionalEventListener;
 
 /**
- * Sends the reset email after the request's transaction commits, on another thread. The response therefore takes
- * the same time whether or not an email is sent, so it does not reveal which addresses are registered, and a slow
- * mail server does not slow down the API.
+ * Sends the reset email once the transaction that created the link has committed, so no email goes out for a link
+ * that was rolled back. It runs on the background thread of {@link PasswordResetService#request}, so a slow mail
+ * server never slows down the API (and SMTP timeouts in application.yml keep it from hanging forever).
  */
 @Component
 class PasswordResetMailer {
@@ -27,7 +26,6 @@ class PasswordResetMailer {
         this.properties = properties;
     }
 
-    @Async
     @TransactionalEventListener
     void send(PasswordResetRequested event) {
         SimpleMailMessage message = new SimpleMailMessage();
@@ -45,8 +43,8 @@ class PasswordResetMailer {
         try {
             mailSender.send(message);
         } catch (MailException ex) {
-            // The token is not logged: anyone who can read the logs could use it.
-            log.error("Could not send the password reset email to {}", event.email(), ex);
+            // Neither the token nor the address is logged: the token would let log readers reset the password.
+            log.error("Could not send the password reset email to user {}", event.userId(), ex);
         }
     }
 }
