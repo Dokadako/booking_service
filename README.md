@@ -25,6 +25,9 @@ docker compose up --build
 ```
 - API: http://localhost:8080
 - Swagger UI: http://localhost:8080/swagger-ui.html (enabled by `compose.yaml` for local development only)
+- PostgreSQL from this machine: `localhost:5432` (role `booking`). If compose reports *port 5432 is already
+  allocated / address already in use*, another PostgreSQL is running there: stop it, or set `DB_HOST_PORT=5433`
+  in `.env`.
 
 The database is created on the first start of an empty volume. A volume created by an older `compose.yaml`
 runs the app as a superuser, so the database now stays *unhealthy* on it (and the app logs a warning if it
