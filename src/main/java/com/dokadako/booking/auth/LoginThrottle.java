@@ -6,7 +6,7 @@ import java.time.Instant;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.dokadako.booking.common.TooManyRequestsException;
 
@@ -29,11 +29,13 @@ class LoginThrottle {
 
     private final JdbcClient jdbcClient;
     private final AdvisoryLocks locks;
+    private final TransactionTemplate transactions;
     private final Clock clock;
 
-    LoginThrottle(JdbcClient jdbcClient, AdvisoryLocks locks, Clock clock) {
+    LoginThrottle(JdbcClient jdbcClient, AdvisoryLocks locks, TransactionTemplate transactions, Clock clock) {
         this.jdbcClient = jdbcClient;
         this.locks = locks;
+        this.transactions = transactions;
         this.clock = clock;
     }
 
@@ -43,23 +45,24 @@ class LoginThrottle {
      * only afterwards, a burst of parallel guesses would all pass the check. Attempts from one IP are counted one
      * after another, under a lock on that IP.
      */
-    @Transactional
     void reserveAttempt(ClientIpKey ip, String email) {
-        // A blocked IP is refused before waiting for the lock: during a flood from it, its requests would otherwise
-        // queue for the lock, each holding a database connection that other users need.
+        // A blocked IP is refused first, with one statement outside any transaction: during a flood from it, each
+        // refusal then holds a database connection only briefly, instead of queueing for the lock while holding one.
         refuseIfBlocked(ip);
-        locks.lock(AdvisoryLocks.Kind.LOGIN_IP, ip.value());
-        // Checked again under the lock: attempts counted while this one waited may have reached the limit.
-        refuseIfBlocked(ip);
-        jdbcClient.sql("""
-                        insert into failed_logins (ip, email_hash, failures, last_failure_at)
-                        values (:ip, :emailHash, 1, :now)
-                        on conflict (ip, email_hash) do update
-                            set failures = failed_logins.failures + 1, last_failure_at = :now""")
-                .param("ip", ip.value())
-                .param("emailHash", Hashes.sha256(email))
-                .param("now", Timestamp.from(Instant.now(clock)))
-                .update();
+        transactions.executeWithoutResult(status -> {
+            locks.lock(AdvisoryLocks.Kind.LOGIN_IP, ip.value());
+            // Checked again under the lock: attempts counted while this one waited may have reached the limit.
+            refuseIfBlocked(ip);
+            jdbcClient.sql("""
+                            insert into failed_logins (ip, email_hash, failures, last_failure_at)
+                            values (:ip, :emailHash, 1, :now)
+                            on conflict (ip, email_hash) do update
+                                set failures = failed_logins.failures + 1, last_failure_at = :now""")
+                    .param("ip", ip.value())
+                    .param("emailHash", Hashes.sha256(email))
+                    .param("now", Timestamp.from(Instant.now(clock)))
+                    .update();
+        });
     }
 
     /** After a successful login: that account's failures from this IP are forgiven, nobody else's. */
