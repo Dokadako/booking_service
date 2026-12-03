@@ -44,37 +44,44 @@ class LoginThrottle {
      * after another, under a lock on that IP.
      */
     @Transactional
-    void reserveAttempt(String clientIp, String email) {
-        String ip = ClientIps.key(clientIp);
-        locks.lock(AdvisoryLocks.Kind.LOGIN_IP, ip);
-        int failures = jdbcClient.sql("select coalesce(sum(failures), 0) from failed_logins where ip = :ip")
-                .param("ip", ip)
-                .query(Integer.class)
-                .single();
-        if (failures >= MAX_FAILED_ATTEMPTS) {
-            throw new TooManyRequestsException(BLOCKED_MESSAGE);
-        }
+    void reserveAttempt(ClientIpKey ip, String email) {
+        // A blocked IP is refused before waiting for the lock: during a flood from it, its requests would otherwise
+        // queue for the lock, each holding a database connection that other users need.
+        refuseIfBlocked(ip);
+        locks.lock(AdvisoryLocks.Kind.LOGIN_IP, ip.value());
+        // Checked again under the lock: attempts counted while this one waited may have reached the limit.
+        refuseIfBlocked(ip);
         jdbcClient.sql("""
                         insert into failed_logins (ip, email_hash, failures, last_failure_at)
                         values (:ip, :emailHash, 1, :now)
                         on conflict (ip, email_hash) do update
                             set failures = failed_logins.failures + 1, last_failure_at = :now""")
-                .param("ip", ip)
+                .param("ip", ip.value())
                 .param("emailHash", Hashes.sha256(email))
                 .param("now", Timestamp.from(Instant.now(clock)))
                 .update();
     }
 
     /** After a successful login: that account's failures from this IP are forgiven, nobody else's. */
-    void forgiveFailures(String clientIp, String email) {
+    void forgiveFailures(ClientIpKey ip, String email) {
         jdbcClient.sql("delete from failed_logins where ip = :ip and email_hash = :emailHash")
-                .param("ip", ClientIps.key(clientIp))
+                .param("ip", ip.value())
                 .param("emailHash", Hashes.sha256(email))
                 .update();
     }
 
     /** After a completed password reset: the IP the reset was requested from starts again from zero. */
-    void unblock(String clientIp) {
-        jdbcClient.sql("delete from failed_logins where ip = :ip").param("ip", ClientIps.key(clientIp)).update();
+    void unblock(ClientIpKey ip) {
+        jdbcClient.sql("delete from failed_logins where ip = :ip").param("ip", ip.value()).update();
+    }
+
+    private void refuseIfBlocked(ClientIpKey ip) {
+        int failures = jdbcClient.sql("select coalesce(sum(failures), 0) from failed_logins where ip = :ip")
+                .param("ip", ip.value())
+                .query(Integer.class)
+                .single();
+        if (failures >= MAX_FAILED_ATTEMPTS) {
+            throw new TooManyRequestsException(BLOCKED_MESSAGE);
+        }
     }
 }

@@ -3,13 +3,11 @@ package com.dokadako.booking.auth;
 import java.time.Clock;
 import java.time.Instant;
 
-import org.springframework.scheduling.annotation.Async;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.dokadako.booking.common.BadRequestException;
-import com.dokadako.booking.config.BackgroundWorkConfig;
 import com.dokadako.booking.user.User;
 
 /**
@@ -21,19 +19,19 @@ class PasswordResetService {
 
     static final String INVALID_LINK = "This link is invalid or has expired; request a new one";
 
-    private final PasswordResetLinks links;
-    private final PasswordResetMailer mailer;
+    private final ResetRequestLimiter limiter;
+    private final PasswordResetWorker worker;
     private final PasswordResetTokenRepository tokenRepository;
     private final AdvisoryLocks locks;
     private final LoginThrottle loginThrottle;
     private final PasswordEncoder passwordEncoder;
     private final Clock clock;
 
-    PasswordResetService(PasswordResetLinks links, PasswordResetMailer mailer,
+    PasswordResetService(ResetRequestLimiter limiter, PasswordResetWorker worker,
                          PasswordResetTokenRepository tokenRepository, AdvisoryLocks locks,
                          LoginThrottle loginThrottle, PasswordEncoder passwordEncoder, Clock clock) {
-        this.links = links;
-        this.mailer = mailer;
+        this.limiter = limiter;
+        this.worker = worker;
         this.tokenRepository = tokenRepository;
         this.locks = locks;
         this.loginThrottle = loginThrottle;
@@ -42,17 +40,16 @@ class PasswordResetService {
     }
 
     /**
-     * Creates a link and emails it, if the email is registered and the hourly caps allow.
-     * <p>
-     * Runs in the background, on its own small thread pool: the caller answers at once and the same way in every
-     * case, so neither the answer nor its timing reveals whether the email is registered (a registered one costs
-     * database writes and an email). The link is created in its own transaction, which has ended before the email
-     * is sent, so a slow mail server never holds a database connection. If something fails here, Spring logs the
-     * exception; the caller has already answered.
+     * Has a link created and emailed, if the email is registered and the limits allow. Returns at once: the work
+     * happens in the background ({@link PasswordResetWorker}), so the caller answers the same way, and as fast, in
+     * every case — neither the answer nor its timing reveals whether the email is registered. Requests over the
+     * per-IP rate ({@link ResetRequestLimiter}) are not processed at all.
      */
-    @Async(BackgroundWorkConfig.PASSWORD_RESET_EXECUTOR)
     void requestReset(String email, String clientIp) {
-        links.createIfAllowed(email, clientIp).ifPresent(mailer::send);
+        ClientIpKey ip = ClientIps.key(clientIp);
+        if (limiter.tryAcquire(ip)) {
+            worker.process(email, ip);
+        }
     }
 
     @Transactional

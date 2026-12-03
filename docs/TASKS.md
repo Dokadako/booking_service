@@ -47,6 +47,18 @@ Two bookings of the same room must not overlap: `a.start < b.end AND b.start < a
 - Registration answers `409 Email is already registered`, which reveals that an account exists. Fix together
   with email verification (answer the same way either way and send an email).
 - Per-user booking limits (how many and how far ahead): depends on who the service is for; to be decided.
+- Login protection, open points from the security audit (decide before a public deploy):
+  - **Shared IP kept blocked by an insider** (5 guesses, then the IP's 10 reset emails used up with their own
+    accounts). Options: an admin action to unblock an IP (the reset links show which accounts used up the
+    emails), or blocks that expire after some time.
+  - **IPv6 /48:** one attacker with a /48 has 65,536 /64 keys. Option: a second, coarser count per /48 with a
+    higher limit (e.g. 50 failures), under the same lock.
+  - **Reset queue fairness:** many IPs together can fill the queue of 100 and get everyone's requests dropped.
+    Options: at most 1–2 queued requests per IP key, a larger queue (entries are ~400 bytes).
+  - A failed send still uses up one of the account's 3 emails an hour (the link is stored first).
+  - `failed_logins.email_hash` is plain SHA-256; with a list of known addresses the tried emails can be
+    recovered. Option: an HMAC with a server-side key.
+  - `POST /api/auth/register` has no rate limit (one BCrypt per call).
 - Tokens cannot be revoked: a demoted admin keeps admin rights until the token expires (max 24 h). If that is
   not acceptable, check the role in the database for admin actions.
 - Scheduled job that marks finished bookings, with a test using a fixed `Clock`.

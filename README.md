@@ -128,15 +128,23 @@ Trade-offs and limits:
 - Someone with a registered account can lift their own IP's block by resetting their own password, then guess
   5 more times. The email caps bound this to about 50 extra guesses per IP per hour; restricting sign-up to
   verified university emails will make extra accounts hard to get.
-- A reset does not log out existing sessions: JWTs stay valid until they expire (at most `JWT_TTL`, 24 h).
+- All limits count per IPv4 address or per IPv6 /64. Providers often give one customer a /56 or a /48 (256 or
+  65,536 /64s), which multiplies what one attacker can do over IPv6. See docs/TASKS.md.
+- One person behind a shared IP can keep it blocked: 5 wrong guesses block it, and using up the IP's 10 reset
+  emails an hour (with their own accounts) keeps others from unblocking it. See docs/TASKS.md.
+- A reset does not log out existing sessions: JWTs stay valid until they expire (`JWT_TTL`: 1 h by default,
+  24 h at most).
 - The token travels in the link's query string. The frontend page that receives it should send
   `Referrer-Policy: no-referrer`, so the token does not leak to other sites.
 
 Configuration:
-- Behind a reverse proxy, set `FORWARD_HEADERS_STRATEGY=native` so the real client IP is used (Tomcat reads
-  `X-Forwarded-For` from the right and stops at the first untrusted address). Never `framework`: it trusts the
-  leftmost value, which the client writes itself. Without a proxy keep the default `none` — but behind a proxy
-  `none` makes every client look like the proxy, so 5 failures from anyone would block all logins.
+- Behind a reverse proxy, set `FORWARD_HEADERS_STRATEGY=native` and `TRUSTED_PROXIES` to exactly the proxy's
+  addresses (comma-separated CIDRs). Tomcat then reads `X-Forwarded-For` from the right and stops at the first
+  address that is not one of them: the client. `TRUSTED_PROXIES` defaults to none, because Tomcat's own default
+  trusts every private network — on a campus LAN or VPN any client could then write its own "IP". Never use
+  `framework`: it trusts the leftmost value, which the client writes itself. Without a proxy keep the default
+  `none` — but behind a proxy `none` makes every client look like the proxy, so 5 failures from anyone would
+  block all logins.
 - Mail: `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_SMTP_AUTH`. STARTTLS is required by
   default (`MAIL_STARTTLS=false` only for a local catcher like Mailpit).
 - Required, without defaults (the app does not start without them): `MAIL_FROM`, and `PASSWORD_RESET_URL`, the
@@ -154,9 +162,10 @@ Configuration:
 - **Admin:** created from `ADMIN_EMAIL` / `ADMIN_PASSWORD` (both or neither; at least 12 characters) before
   the server accepts requests. `ADMIN_PASSWORD` is only the starting password: later the admin changes it with a
   password reset, and a restart does not undo that. To replace it from the environment (for example after a
-  leak), set `ADMIN_PASSWORD_ROTATE=true` for one restart; open reset links are then used up. Changing
-  `ADMIN_EMAIL` creates a second admin and leaves the old one an admin (a warning is logged on every start).
-  Tokens issued before a password change stay valid until they expire; after a leak, change `JWT_SECRET` too.
+  leak), set a new `ADMIN_PASSWORD` together with `ADMIN_PASSWORD_ROTATE=true`; open reset links are then used
+  up. Each value is applied once, so a flag left switched on cannot undo later resets. Changing `ADMIN_EMAIL`
+  creates a second admin and leaves the old one an admin (a warning is logged on every start). Tokens issued
+  before a password change stay valid until they expire; after a leak, change `JWT_SECRET` too.
 - **Database:** the app connects as a role that owns its database but is not a superuser; compose publishes
   PostgreSQL on `127.0.0.1` only.
 - **API docs** are off unless `API_DOCS_ENABLED=true`.

@@ -1,6 +1,7 @@
 package com.dokadako.booking.user;
 
 import java.time.Clock;
+import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -9,6 +10,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -16,8 +18,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 /**
  * Creates the administrator from ADMIN_EMAIL / ADMIN_PASSWORD (validated by {@link AdminProperties}), so no
  * credentials live in code or migrations. ADMIN_PASSWORD is the password the admin starts with; later it changes
- * only with a password reset, or with ADMIN_PASSWORD_ROTATE=true for one restart. Overwriting it on every start
- * would undo a reset made because the old password leaked.
+ * with a password reset, or with ADMIN_PASSWORD_ROTATE=true and a NEW ADMIN_PASSWORD. Each value is applied once
+ * (table applied_admin_passwords): overwriting on every start would undo a reset made because the old password
+ * leaked, even if the flag were left switched on.
  * <p>
  * Runs when all beans exist. Spring Boot opens Tomcat's port only after that, when the context starts, so nobody
  * can register the admin's email as a regular user first.
@@ -32,15 +35,18 @@ class AdminInitializer implements SmartInitializingSingleton {
     private final PasswordEncoder passwordEncoder;
     private final TransactionTemplate transactionTemplate;
     private final ApplicationEventPublisher events;
+    private final JdbcClient jdbcClient;
     private final Clock clock;
 
     AdminInitializer(AdminProperties properties, UserRepository userRepository, PasswordEncoder passwordEncoder,
-                     TransactionTemplate transactionTemplate, ApplicationEventPublisher events, Clock clock) {
+                     TransactionTemplate transactionTemplate, ApplicationEventPublisher events,
+                     JdbcClient jdbcClient, Clock clock) {
         this.properties = properties;
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.transactionTemplate = transactionTemplate;
         this.events = events;
+        this.jdbcClient = jdbcClient;
         this.clock = clock;
     }
 
@@ -61,6 +67,7 @@ class AdminInitializer implements SmartInitializingSingleton {
         if (existing.isEmpty()) {
             userRepository.save(new User(email, passwordEncoder.encode(properties.password()),
                     Role.ADMIN, Instant.now(clock)));
+            rememberApplied(properties.password());
             log.info("Created admin user {}", email);
             return;
         }
@@ -72,14 +79,30 @@ class AdminInitializer implements SmartInitializingSingleton {
         if (passwordEncoder.matches(properties.password(), user.getPasswordHash())) {
             return;
         }
-        if (properties.rotatePassword()) {
+        if (properties.rotatePassword() && !appliedBefore(properties.password())) {
             user.changePasswordHash(passwordEncoder.encode(properties.password()));
+            rememberApplied(properties.password());
             events.publishEvent(new PasswordChanged(user.getId()));
             log.info("Changed the password of admin user {} (ADMIN_PASSWORD_ROTATE); unset that flag now", email);
         } else {
             log.info("Admin user {} has a password other than ADMIN_PASSWORD (changed by a reset?); keeping it. "
-                    + "Set ADMIN_PASSWORD_ROTATE=true for one restart to replace it.", email);
+                    + "To replace it, set a new ADMIN_PASSWORD with ADMIN_PASSWORD_ROTATE=true.", email);
         }
+    }
+
+    private boolean appliedBefore(String password) {
+        return jdbcClient.sql("select password_hash from applied_admin_passwords")
+                .query(String.class)
+                .list()
+                .stream()
+                .anyMatch(hash -> passwordEncoder.matches(password, hash));
+    }
+
+    private void rememberApplied(String password) {
+        jdbcClient.sql("insert into applied_admin_passwords (password_hash, applied_at) values (:hash, :now)")
+                .param("hash", passwordEncoder.encode(password))
+                .param("now", Timestamp.from(Instant.now(clock)))
+                .update();
     }
 
     /** Changing ADMIN_EMAIL creates a new admin but leaves the old one an admin; say so on every start. */

@@ -1,14 +1,23 @@
 server:
-  # Behind a reverse proxy (Render, Fly.io, nginx), set FORWARD_HEADERS_STRATEGY=native: Tomcat then reads
-  # X-Forwarded-For from the right and takes the first address that is not a trusted proxy, i.e. the client.
-  # Trusted proxies default to private networks; set SERVER_TOMCAT_REMOTEIP_INTERNAL_PROXIES (a regular
-  # expression) if your proxy is elsewhere. Do not use "framework": it takes the leftmost value, which the client
-  # writes itself, so anyone could pretend to be any IP. Without a proxy keep "none".
+  # Behind a reverse proxy (Render, Fly.io, nginx), set FORWARD_HEADERS_STRATEGY=native and TRUSTED_PROXIES to the
+  # proxy's addresses (comma-separated CIDRs, e.g. 10.0.4.0/24). Tomcat then reads X-Forwarded-For from the right
+  # and takes the first address that is not one of those proxies, i.e. the client. TRUSTED_PROXIES defaults to
+  # none: Tomcat's own default trusts every private network, so on a campus LAN or VPN any client could write its
+  # own "IP". Never use "framework": it takes the leftmost value, which the client writes itself.
+  # Without a proxy keep "none".
   forward-headers-strategy: ${FORWARD_HEADERS_STRATEGY:none}
+  tomcat:
+    remoteip:
+      internal-proxies: ${TRUSTED_PROXIES:}
 
 spring:
   application:
     name: booking-service
+  task:
+    execution:
+      # Keep Spring Boot's default executor for any background work other than password resets, which have
+      # their own pool (BackgroundWorkConfig); without "force" Boot would skip it because that pool exists.
+      mode: force
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/booking}
     username: ${DB_USERNAME:booking}

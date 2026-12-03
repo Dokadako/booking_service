@@ -54,12 +54,13 @@ class AuthService {
      */
     AuthDtos.TokenResponse login(AuthDtos.LoginRequest request, String clientIp) {
         String email = Emails.normalize(request.email());
-        loginThrottle.reserveAttempt(clientIp, email);
+        ClientIpKey ip = ClientIps.key(clientIp);
+        loginThrottle.reserveAttempt(ip, email);
         Optional<User> user = findUserIfPasswordMatches(email, request.password());
         if (user.isEmpty()) {
             throw new BadCredentialsException("Invalid email or password");
         }
-        loginThrottle.forgiveFailures(clientIp, email);
+        loginThrottle.forgiveFailures(ip, email);
         return tokenService.issue(user.get());
     }
 

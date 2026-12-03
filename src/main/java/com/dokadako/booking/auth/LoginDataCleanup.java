@@ -36,7 +36,7 @@ class LoginDataCleanup {
 
     @Scheduled(cron = "0 17 3 * * *", zone = "UTC")
     @Transactional
-    public void deleteOldData() {
+    void deleteOldData() {
         Instant now = Instant.now(clock);
         int failures = jdbcClient.sql("""
                         delete from failed_logins old

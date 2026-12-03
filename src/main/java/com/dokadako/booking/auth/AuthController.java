@@ -18,13 +18,10 @@ class AuthController {
 
     private final AuthService authService;
     private final PasswordResetService passwordResetService;
-    private final ResetRequestLimiter resetRequestLimiter;
 
-    AuthController(AuthService authService, PasswordResetService passwordResetService,
-                   ResetRequestLimiter resetRequestLimiter) {
+    AuthController(AuthService authService, PasswordResetService passwordResetService) {
         this.authService = authService;
         this.passwordResetService = passwordResetService;
-        this.resetRequestLimiter = resetRequestLimiter;
     }
 
     @PostMapping("/register")
@@ -39,17 +36,12 @@ class AuthController {
         return authService.login(request, http.getRemoteAddr());
     }
 
-    /**
-     * Always 202 with the same text, so the answer does not reveal whether the email is registered. Requests over
-     * the per-IP rate limit are answered the same way but not processed.
-     */
+    /** Always 202 with the same text, so the answer does not reveal whether the email is registered. */
     @PostMapping("/password-reset")
     @ResponseStatus(HttpStatus.ACCEPTED)
     AuthDtos.MessageResponse requestPasswordReset(@Valid @RequestBody AuthDtos.PasswordResetRequest request,
                                                   HttpServletRequest http) {
-        if (resetRequestLimiter.tryAcquire(http.getRemoteAddr())) {
-            passwordResetService.requestReset(request.email(), http.getRemoteAddr());
-        }
+        passwordResetService.requestReset(request.email(), http.getRemoteAddr());
         return new AuthDtos.MessageResponse(
                 "If an account exists for this email, we have sent it a link to reset the password.");
     }

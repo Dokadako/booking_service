@@ -58,7 +58,8 @@ class PasswordResetToken {
         return user;
     }
 
-    String getRequestedFromIp() {
-        return requestedFromIp;
+    /** Stored as the key made from the requesting IP, not the raw IP. */
+    ClientIpKey getRequestedFromIp() {
+        return new ClientIpKey(requestedFromIp);
     }
 }

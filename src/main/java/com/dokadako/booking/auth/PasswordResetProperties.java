@@ -49,6 +49,6 @@ public record PasswordResetProperties(String url, Duration ttl, String mailFrom)
             return false;
         }
         return "https".equals(uri.getScheme())
-                || "http".equals(uri.getScheme()) && "localhost".equals(uri.getHost());
+                || ("http".equals(uri.getScheme()) && "localhost".equals(uri.getHost()));
     }
 }
