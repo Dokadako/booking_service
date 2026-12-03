@@ -150,7 +150,7 @@ abstract class AbstractPasswordResetIntegrationTest extends AbstractIntegrationT
     /** The links requested from the IP, or from its IPv6 network, for any account. */
     long linksRequestedFrom(String ip) {
         return jdbcClient.sql("SELECT COUNT(*) FROM password_reset_tokens WHERE requested_from_ip = ?")
-                .param(ClientIps.key(ip))
+                .param(ClientIps.key(ip).value())
                 .query(Long.class)
                 .single();
     }
@@ -168,13 +168,13 @@ abstract class AbstractPasswordResetIntegrationTest extends AbstractIntegrationT
                                now() - INTERVAL '1 minute', now() + INTERVAL '9 minutes'
                         FROM users u CROSS JOIN generate_series(1, ?)
                         WHERE u.email = ?""")
-                .params(ClientIps.key(ip), count, earlierAccount)
+                .params(ClientIps.key(ip).value(), count, earlierAccount)
                 .update();
     }
 
     /**
      * Holds one of the application's advisory locks, as {@link AdvisoryLocks} takes it, until closed; e.g.
-     * {@code holdTheLock(Kind.RESET_IP, ClientIps.key(clientIp))}, the first lock processing a reset request takes.
+     * {@code holdTheLock(Kind.RESET_IP, ClientIps.key(clientIp).value())}, the first lock processing a reset request takes.
      */
     HeldAdvisoryLock holdTheLock(AdvisoryLocks.Kind kind, String key) throws Exception {
         return HeldAdvisoryLock.take(advisoryLocks, transactions, kind, key);

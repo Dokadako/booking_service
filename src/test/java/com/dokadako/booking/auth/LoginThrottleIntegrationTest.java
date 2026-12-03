@@ -1,16 +1,15 @@
 package com.dokadako.booking.auth;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
@@ -21,6 +20,7 @@ import org.springframework.http.MediaType;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import com.dokadako.booking.AbstractIntegrationTest;
+import com.dokadako.booking.AllAtOnce;
 
 /**
  * Once the failed logins from one client IP add up to 5, logins from it are refused with 429, even with the right
@@ -38,6 +38,9 @@ class LoginThrottleIntegrationTest extends AbstractIntegrationTest {
 
     @Autowired
     private TransactionTemplate transactions;
+
+    /** A refusal that waited for the IP's lock would take until lock_timeout, 2 s in tests. */
+    private static final Duration REFUSED_WITHIN = Duration.ofSeconds(1);
 
     private final String clientIp = uniqueClientIp();
 
@@ -182,7 +185,8 @@ class LoginThrottleIntegrationTest extends AbstractIntegrationTest {
         String email = registerNewUser();
 
         // when: ten wrong passwords from one IP, all released at the same moment
-        List<String> answers = sendAllAtOnce(10, () -> postLoginFrom(clientIp, email, "wrong-password"));
+        List<String> answers = AllAtOnce.run(10,
+                () -> outcomeOf(() -> postLoginFrom(clientIp, email, "wrong-password")).status());
 
         // then: each attempt was counted before its password was checked, so only five were checked
         assertThat(answers).as("answers").containsOnly(UNAUTHORIZED, TOO_MANY_REQUESTS);
@@ -201,8 +205,7 @@ class LoginThrottleIntegrationTest extends AbstractIntegrationTest {
         // holds the IP's lock, which counting an attempt takes, until all five wait for it
         Future<Outcome> rightPassword;
         List<Future<Outcome>> guesses = new ArrayList<>();
-        try (HeldAdvisoryLock held = HeldAdvisoryLock.take(advisoryLocks, transactions,
-                AdvisoryLocks.Kind.LOGIN_IP, ClientIps.key(clientIp))) {
+        try (HeldAdvisoryLock held = holdTheLoginLockOf(clientIp)) {
             rightPassword = sendInBackground(() -> postLoginFrom(clientIp, email, REGISTERED_PASSWORD));
             awaitConnectionsWaitingForALock("the right password waits to be counted", 1);
             for (int i = 0; i < 4; i++) {
@@ -221,12 +224,32 @@ class LoginThrottleIntegrationTest extends AbstractIntegrationTest {
         assertThat(failuresCountedFor(clientIp)).as("failures counted for the IP").isEqualTo(4);
     }
 
+    @Test
+    void shouldRefuseABlockedIpWithoutWaitingForItsLock() throws Exception {
+        // given: a blocked IP, whose lock another transaction holds, e.g. one of many requests of a flood from it
+        String email = registerNewUser();
+        failLoginsFrom(clientIp, email, 5);
+        try (HeldAdvisoryLock held = holdTheLoginLockOf(clientIp)) {
+
+            // when / then: refused at once. Waiting for the lock would hold a database connection that other users
+            // need, until lock_timeout ended the wait after 2 s with a 503
+            assertTimeoutPreemptively(REFUSED_WITHIN, () -> postLoginFrom(clientIp, email, REGISTERED_PASSWORD)
+                    .andExpect(status().isTooManyRequests()));
+        }
+    }
+
     // --- helpers ---
+
+    /** Holds the lock that counting an attempt from the IP takes, as LoginThrottle takes it, until closed. */
+    private HeldAdvisoryLock holdTheLoginLockOf(String ip) throws Exception {
+        return HeldAdvisoryLock.take(advisoryLocks, transactions, AdvisoryLocks.Kind.LOGIN_IP,
+                ClientIps.key(ip).value());
+    }
 
     /** The failures counted for the IP, over all emails tried from it. */
     private int failuresCountedFor(String ip) {
         return jdbcClient.sql("SELECT COALESCE(SUM(failures), 0) FROM failed_logins WHERE ip = ?")
-                .param(ClientIps.key(ip))
+                .param(ClientIps.key(ip).value())
                 .query(Integer.class)
                 .single();
     }
@@ -234,38 +257,9 @@ class LoginThrottleIntegrationTest extends AbstractIntegrationTest {
     /** The failures counted for one email tried from the IP; 0 when there are none. */
     private int failuresCountedFor(String ip, String email) {
         return jdbcClient.sql("SELECT failures FROM failed_logins WHERE ip = ? AND email_hash = ?")
-                .params(ClientIps.key(ip), Hashes.sha256(email))
+                .params(ClientIps.key(ip).value(), Hashes.sha256(email))
                 .query(Integer.class)
                 .optional()
                 .orElse(0);
-    }
-
-    /**
-     * Sends the request this many times, each from its own thread, all released at the same moment; returns how
-     * each one was answered, such as "401 UNAUTHORIZED".
-     */
-    private static List<String> sendAllAtOnce(int times, Request request) throws Exception {
-        ExecutorService senders = Executors.newFixedThreadPool(times);
-        try {
-            CountDownLatch ready = new CountDownLatch(times);
-            CountDownLatch go = new CountDownLatch(1);
-            List<Future<String>> pending = new ArrayList<>();
-            for (int i = 0; i < times; i++) {
-                pending.add(senders.submit(() -> {
-                    ready.countDown();
-                    go.await();
-                    return outcomeOf(request).status();
-                }));
-            }
-            assertThat(ready.await(10, TimeUnit.SECONDS)).as("all threads ready to send").isTrue();
-            go.countDown();
-            List<String> answers = new ArrayList<>();
-            for (Future<String> answer : pending) {
-                answers.add(answer.get(10, TimeUnit.SECONDS));
-            }
-            return answers;
-        } finally {
-            senders.shutdownNow();
-        }
     }
 }

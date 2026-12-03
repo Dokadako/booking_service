@@ -10,12 +10,16 @@ import org.springframework.boot.test.context.TestComponent;
 import org.springframework.core.task.TaskDecorator;
 
 /**
- * Counts the tasks the application runs in the background ({@code @Async}, e.g. PasswordResetService.requestReset),
- * so a test can wait until all of them have finished. The executors (Spring Boot's and BackgroundWorkConfig's
- * password reset executor) take a TaskDecorator bean and call it on the thread that submits the task: a request's
- * background task is counted before the request has been answered, so once this count is back to zero its work is
- * done, email included. A task the reset executor drops because its queue is full would stay counted; no test here
- * fills that queue of 100.
+ * Counts the tasks the application runs in the background ({@code @Async}), so a test can wait until all of them have
+ * finished. Two executors run them, and both take a TaskDecorator bean:
+ * <ul>
+ *   <li>BackgroundWorkConfig's password reset pool, which runs PasswordResetWorker.process;</li>
+ *   <li>Spring Boot's default executor, kept next to it by {@code spring.task.execution.mode: force}, for any
+ *       other {@code @Async} work.</li>
+ * </ul>
+ * Both call the decorator on the thread that submits the task: a request's background task is counted before the
+ * request has been answered, so once this count is back to zero its work is done, email included. A task the reset
+ * pool drops because its queue is full would stay counted; no test here fills that queue of 100.
  */
 @TestComponent
 public class BackgroundTasks implements TaskDecorator {

@@ -128,13 +128,13 @@ class LoginDataCleanupIntegrationTest extends AbstractIntegrationTest {
 
     private void storeFailures(String ip, String email, int failures, Instant lastFailureAt) {
         jdbcClient.sql("INSERT INTO failed_logins (ip, email_hash, failures, last_failure_at) VALUES (?, ?, ?, ?)")
-                .params(ClientIps.key(ip), Hashes.sha256(email), failures, Timestamp.from(lastFailureAt))
+                .params(ClientIps.key(ip).value(), Hashes.sha256(email), failures, Timestamp.from(lastFailureAt))
                 .update();
     }
 
     private int failuresStoredFor(String ip) {
         return jdbcClient.sql("SELECT COALESCE(SUM(failures), 0) FROM failed_logins WHERE ip = ?")
-                .param(ClientIps.key(ip))
+                .param(ClientIps.key(ip).value())
                 .query(Integer.class)
                 .single();
     }
@@ -146,7 +146,7 @@ class LoginDataCleanupIntegrationTest extends AbstractIntegrationTest {
                             (user_id, token_hash, requested_from_ip, created_at, expires_at, used_at)
                         SELECT id, encode(sha256(gen_random_uuid()::text::bytea), 'hex'), ?, ?, ?, ?
                         FROM users WHERE email = ?""")
-                .params(ClientIps.key(clientIp), Timestamp.from(expiresAt.minus(Duration.ofMinutes(10))),
+                .params(ClientIps.key(clientIp).value(), Timestamp.from(expiresAt.minus(Duration.ofMinutes(10))),
                         Timestamp.from(expiresAt), used ? Timestamp.from(expiresAt.minus(Duration.ofMinutes(5))) : null,
                         email)
                 .update();

@@ -60,6 +60,9 @@ class AuthServiceTest {
     /** The IP the login comes from, as the controller reads it from the connection. */
     private static final String CLIENT_IP = "203.0.113.7";
 
+    /** What the throttle counts that IP by. */
+    private static final ClientIpKey CLIENT_IP_KEY = new ClientIpKey("203.0.113.7");
+
     @Mock
     private UserRepository userRepository;
 
@@ -179,7 +182,7 @@ class AuthServiceTest {
     void shouldRefuseABlockedIpWithoutCheckingThePassword() {
         // given: the IP has failed 5 times
         doThrow(new TooManyRequestsException(LoginThrottle.BLOCKED_MESSAGE))
-                .when(loginThrottle).reserveAttempt(CLIENT_IP, KNOWN_EMAIL);
+                .when(loginThrottle).reserveAttempt(CLIENT_IP_KEY, KNOWN_EMAIL);
 
         // when / then: refused even before the user is looked up
         assertThatThrownBy(() -> logIn(KNOWN_EMAIL, PASSWORD))
@@ -201,7 +204,7 @@ class AuthServiceTest {
 
         // then: counted first, so parallel guesses cannot all pass while their passwords are checked
         InOrder order = inOrder(loginThrottle, passwordEncoder);
-        order.verify(loginThrottle).reserveAttempt(CLIENT_IP, KNOWN_EMAIL);
+        order.verify(loginThrottle).reserveAttempt(CLIENT_IP_KEY, KNOWN_EMAIL);
         order.verify(passwordEncoder).matches(PASSWORD, USERS_PASSWORD_HASH);
     }
 
@@ -214,7 +217,7 @@ class AuthServiceTest {
         catchThrowable(() -> logIn("  User@Test.LOCAL ", PASSWORD));
 
         // then: otherwise "User@..." and "user@..." would be counted, and forgiven, separately
-        verify(loginThrottle).reserveAttempt(CLIENT_IP, KNOWN_EMAIL);
+        verify(loginThrottle).reserveAttempt(CLIENT_IP_KEY, KNOWN_EMAIL);
     }
 
     @Test
@@ -228,7 +231,7 @@ class AuthServiceTest {
 
         // then
         assertThat(failure).as("failure").isExactlyInstanceOf(BadCredentialsException.class);
-        verify(loginThrottle).reserveAttempt(CLIENT_IP, KNOWN_EMAIL);
+        verify(loginThrottle).reserveAttempt(CLIENT_IP_KEY, KNOWN_EMAIL);
         verify(loginThrottle, never()).forgiveFailures(any(), any());
     }
 
@@ -242,7 +245,7 @@ class AuthServiceTest {
 
         // then: guessing emails counts as much as guessing passwords
         assertThat(failure).as("failure").isExactlyInstanceOf(BadCredentialsException.class);
-        verify(loginThrottle).reserveAttempt(CLIENT_IP, UNKNOWN_EMAIL);
+        verify(loginThrottle).reserveAttempt(CLIENT_IP_KEY, UNKNOWN_EMAIL);
         verify(loginThrottle, never()).forgiveFailures(any(), any());
     }
 
@@ -256,7 +259,7 @@ class AuthServiceTest {
 
         // then
         assertThat(failure).as("failure").isExactlyInstanceOf(BadCredentialsException.class);
-        verify(loginThrottle).reserveAttempt(CLIENT_IP, KNOWN_EMAIL);
+        verify(loginThrottle).reserveAttempt(CLIENT_IP_KEY, KNOWN_EMAIL);
         verify(loginThrottle, never()).forgiveFailures(any(), any());
     }
 
@@ -271,8 +274,20 @@ class AuthServiceTest {
 
         // then: not the whole IP's (LoginThrottle.unblock), or logging into one's own account would wipe out
         // failures against others
-        verify(loginThrottle).forgiveFailures(CLIENT_IP, KNOWN_EMAIL);
+        verify(loginThrottle).forgiveFailures(CLIENT_IP_KEY, KNOWN_EMAIL);
         verify(loginThrottle, never()).unblock(any());
+    }
+
+    @Test
+    void shouldCountAnIpv6ClientByItsNetwork() {
+        // given
+        givenNoUserWith(KNOWN_EMAIL);
+
+        // when
+        catchThrowable(() -> authService.login(loginRequest(KNOWN_EMAIL, PASSWORD), "2001:db8:a:b::1"));
+
+        // then: one client usually has the whole /64 (see ClientIpsTest)
+        verify(loginThrottle).reserveAttempt(new ClientIpKey("2001:0db8:000a:000b::/64"), KNOWN_EMAIL);
     }
 
     // --- helpers ---

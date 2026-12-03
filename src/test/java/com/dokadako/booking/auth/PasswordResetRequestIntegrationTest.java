@@ -214,7 +214,7 @@ class PasswordResetRequestIntegrationTest extends AbstractPasswordResetIntegrati
     void shouldAnswerBeforeTheRequestHasBeenProcessed() throws Exception {
         // given: another transaction holds the lock that processing a request from this IP takes first
         String email = registerNewUser();
-        try (HeldAdvisoryLock held = holdTheLock(AdvisoryLocks.Kind.RESET_IP, ClientIps.key(clientIp))) {
+        try (HeldAdvisoryLock held = holdTheLock(AdvisoryLocks.Kind.RESET_IP, ClientIps.key(clientIp).value())) {
 
             // when / then: answered at once ...
             assertTimeoutPreemptively(ANSWERED_WITHIN, () -> requestReset(email));

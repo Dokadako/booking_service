@@ -12,7 +12,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * One of the application's advisory locks, taken by {@link AdvisoryLocks} itself, so with the same kind and the same
  * key, and held in a transaction on a thread of its own until closed. Requests that need that lock wait meanwhile.
  * <pre>{@code
- * try (HeldAdvisoryLock held = HeldAdvisoryLock.take(locks, transactions, Kind.RESET_IP, ClientIps.key(ip))) {
+ * try (HeldAdvisoryLock held = HeldAdvisoryLock.take(locks, transactions, Kind.RESET_IP, ClientIps.key(ip).value())) {
  *     ... requests now wait for the lock ...
  * }   // released: they go on
  * }</pre>

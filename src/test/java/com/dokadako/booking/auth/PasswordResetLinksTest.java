@@ -44,7 +44,8 @@ class PasswordResetLinksTest {
 
     private static final long USER_ID = 7L;
     private static final String EMAIL = "user@test.local";
-    private static final String CLIENT_IP = "203.0.113.7";
+    /** The key of the requesting IP, as PasswordResetService makes it. */
+    private static final ClientIpKey CLIENT_IP = new ClientIpKey("203.0.113.7");
 
     @Mock
     private UserRepository userRepository;
@@ -88,7 +89,7 @@ class PasswordResetLinksTest {
 
         // then: always in this order, so two requests can never wait for each other
         InOrder order = inOrder(locks, tokenRepository);
-        order.verify(locks).lock(AdvisoryLocks.Kind.RESET_IP, CLIENT_IP);
+        order.verify(locks).lock(AdvisoryLocks.Kind.RESET_IP, CLIENT_IP.value());
         order.verify(locks).lock(AdvisoryLocks.Kind.RESET_ACCOUNT, Long.toString(USER_ID));
         order.verify(tokenRepository).countByUserIdAndCreatedAtAfter(USER_ID, AN_HOUR_AGO);
     }
@@ -104,7 +105,7 @@ class PasswordResetLinksTest {
 
         // then
         verify(tokenRepository).countByUserIdAndCreatedAtAfter(USER_ID, AN_HOUR_AGO);
-        verify(tokenRepository).countByRequestedFromIpAndCreatedAtAfter(CLIENT_IP, AN_HOUR_AGO);
+        verify(tokenRepository).countByRequestedFromIpAndCreatedAtAfter(CLIENT_IP.value(), AN_HOUR_AGO);
     }
 
     @Test
@@ -124,19 +125,18 @@ class PasswordResetLinksTest {
     }
 
     @Test
-    void shouldCountAndStoreAnIpv6ClientByItsNetwork() {
-        // given
+    void shouldUseTheIpsKeyForTheLockTheCapAndTheStoredLink() {
+        // given: an IPv6 client, counted by its /64
         givenTheAccount();
         givenEmailsInTheLastHour(0, 0);
-        String ipv6 = "2001:db8:a:b::1";
+        ClientIpKey network = ClientIps.key("2001:db8:a:b::1");
 
         // when
-        links.createIfAllowed(EMAIL, ipv6);
+        links.createIfAllowed(EMAIL, network);
 
-        // then: the same key for the lock, the cap and the stored link, which a completed reset unblocks
-        String network = ClientIps.key(ipv6);
-        verify(locks).lock(AdvisoryLocks.Kind.RESET_IP, network);
-        verify(tokenRepository).countByRequestedFromIpAndCreatedAtAfter(network, AN_HOUR_AGO);
+        // then: the same key for all three, so that a completed reset unblocks what it counted
+        verify(locks).lock(AdvisoryLocks.Kind.RESET_IP, network.value());
+        verify(tokenRepository).countByRequestedFromIpAndCreatedAtAfter(network.value(), AN_HOUR_AGO);
         assertThat(storedLink().getRequestedFromIp()).as("stored IP").isEqualTo(network);
     }
 

@@ -77,6 +77,11 @@ class AdminInitializer implements SmartInitializingSingleton {
                     "ADMIN_EMAIL %s belongs to a regular user; choose another address".formatted(email));
         }
         if (passwordEncoder.matches(properties.password(), user.getPasswordHash())) {
+            // Recorded here too: an admin created before V7 has a password nobody recorded as applied, and a
+            // later reset would otherwise be undone by the rotate flag.
+            if (!appliedBefore(properties.password())) {
+                rememberApplied(properties.password());
+            }
             return;
         }
         if (properties.rotatePassword() && !appliedBefore(properties.password())) {

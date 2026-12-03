@@ -10,18 +10,18 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 
-/** At most 5 reset requests per client IP a minute are processed; the count starts afresh every minute. */
+import com.dokadako.booking.AllAtOnce;
+
+/**
+ * At most 5 reset requests per client IP a minute are processed; the count starts afresh every minute. Which key an
+ * IP has (e.g. one for a whole IPv6 /64) is ClientIps' job, see ClientIpsTest and PasswordResetServiceTest.
+ */
 class ResetRequestLimiterTest {
 
-    private static final String CLIENT_IP = "203.0.113.7";
+    private static final ClientIpKey CLIENT_IP = new ClientIpKey("203.0.113.7");
 
     /** A minute starts here, so the tests can move within it and to the next one exactly. */
     private final MutableClock clock = new MutableClock(Instant.parse("2030-06-03T10:00:00Z"));
@@ -68,22 +68,13 @@ class ResetRequestLimiterTest {
         requestTimes(5, CLIENT_IP);
 
         // when / then
-        assertThat(limiter.tryAcquire("203.0.113.8")).as("another IP accepted").isTrue();
-    }
-
-    @Test
-    void shouldCountAllAddressesOfOneIpv6NetworkTogether() {
-        // given: five from one address of a /64
-        requestTimes(5, "2001:db8:a:b::1");
-
-        // when / then
-        assertThat(limiter.tryAcquire("2001:db8:a:b::2")).as("another address of that /64 accepted").isFalse();
+        assertThat(limiter.tryAcquire(new ClientIpKey("203.0.113.8"))).as("another IP accepted").isTrue();
     }
 
     @Test
     void shouldAcceptExactlyFiveOfTwentyRequestsArrivingAtOnce() throws Exception {
-        // when: twenty threads, released at the same moment
-        List<Boolean> accepted = tryAllAtOnce(20, CLIENT_IP);
+        // when
+        List<Boolean> accepted = AllAtOnce.run(20, () -> limiter.tryAcquire(CLIENT_IP));
 
         // then
         assertThat(Collections.frequency(accepted, true)).as("accepted").isEqualTo(5);
@@ -91,37 +82,12 @@ class ResetRequestLimiterTest {
 
     // --- helpers ---
 
-    private List<Boolean> requestTimes(int times, String ip) {
+    private List<Boolean> requestTimes(int times, ClientIpKey ip) {
         List<Boolean> accepted = new ArrayList<>();
         for (int i = 0; i < times; i++) {
             accepted.add(limiter.tryAcquire(ip));
         }
         return accepted;
-    }
-
-    private List<Boolean> tryAllAtOnce(int times, String ip) throws Exception {
-        ExecutorService threads = Executors.newFixedThreadPool(times);
-        try {
-            CountDownLatch ready = new CountDownLatch(times);
-            CountDownLatch go = new CountDownLatch(1);
-            List<Future<Boolean>> pending = new ArrayList<>();
-            for (int i = 0; i < times; i++) {
-                pending.add(threads.submit(() -> {
-                    ready.countDown();
-                    go.await();
-                    return limiter.tryAcquire(ip);
-                }));
-            }
-            assertThat(ready.await(10, TimeUnit.SECONDS)).as("all threads ready").isTrue();
-            go.countDown();
-            List<Boolean> accepted = new ArrayList<>();
-            for (Future<Boolean> result : pending) {
-                accepted.add(result.get(10, TimeUnit.SECONDS));
-            }
-            return accepted;
-        } finally {
-            threads.shutdownNow();
-        }
     }
 
     /** A clock the test moves forward. */

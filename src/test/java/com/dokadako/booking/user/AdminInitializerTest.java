@@ -17,12 +17,14 @@ import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Answers;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -52,6 +54,13 @@ class AdminInitializerTest {
 
     @Mock
     private ApplicationEventPublisher events;
+
+    /**
+     * The table of ADMIN_PASSWORD values applied before, empty here: no value has been applied yet. What it changes
+     * is tested against PostgreSQL in AdminInitializerIntegrationTest.
+     */
+    @Mock(answer = Answers.RETURNS_DEEP_STUBS)
+    private JdbcClient appliedPasswords;
 
     @Test
     void shouldCreateAdminWithNormalizedEmail() {
@@ -98,7 +107,7 @@ class AdminInitializerTest {
         verifyNoInteractions(events);
         assertThat(output.getOut()).as("log")
                 .containsPattern("INFO.*Admin user admin@example.com has a password other than ADMIN_PASSWORD")
-                .contains("Set ADMIN_PASSWORD_ROTATE=true for one restart to replace it.");
+                .contains("To replace it, set a new ADMIN_PASSWORD with ADMIN_PASSWORD_ROTATE=true.");
     }
 
     @Test
@@ -159,7 +168,7 @@ class AdminInitializerTest {
         startWith("", "");
 
         // then
-        verifyNoInteractions(userRepository, transactionManager);
+        verifyNoInteractions(userRepository, transactionManager, appliedPasswords);
     }
 
     // --- other admins ---
@@ -204,7 +213,7 @@ class AdminInitializerTest {
 
     private void start(AdminProperties settings) {
         new AdminInitializer(settings, userRepository, passwordEncoder, new TransactionTemplate(transactionManager),
-                events, Clock.fixed(NOW, ZoneOffset.UTC))
+                events, appliedPasswords, Clock.fixed(NOW, ZoneOffset.UTC))
                 .afterSingletonsInstantiated();
     }
 
