@@ -53,16 +53,16 @@ import com.jayway.jsonpath.JsonPath;
  * shows that the application needs no more. Emails go to Mailpit, also in Docker, as with compose.yaml. The
  * containers are started once and shared by all test classes, matching Spring's cached test context.
  *
- * <h2>Client addresses</h2>
- * Failed logins are counted per client address and 5 in a row block it (LoginThrottle); password reset emails are
- * capped per address too. MockMvc sends every request from {@value #MOCK_MVC_ADDRESS}, so:
+ * <h2>Client IPs</h2>
+ * Failed logins are counted per client IP, and 5 block it (LoginThrottle); password reset requests and emails are
+ * limited per IP too. MockMvc sends every request from {@value #MOCK_MVC_CLIENT_IP}, so:
  * <ul>
- *   <li>Tests that count failed logins, block an address or request password resets send those requests from an
- *       address of their own: {@link #uniqueAddress()} with {@link #from(String)} or {@link #postLoginFrom}. What
- *       they count is then only their own, whatever ran before, and they leave other tests alone.</li>
- *   <li>Other tests keep MockMvc's address, and a wrong password or two in them is fine: before every test,
- *       {@link #forgetFailedLoginsFromMockMvcsAddress()} resets its count, so failures can never add up across
- *       tests until they block the logins of all tests that follow.</li>
+ *   <li>Tests that count failed logins, block an IP or request password resets send those requests from an IP of
+ *       their own: {@link #uniqueClientIp()} with {@link #fromIp(String)} or {@link #postLoginFrom}. What they
+ *       count is then only their own, whatever ran before, and they leave other tests alone.</li>
+ *   <li>Other tests keep MockMvc's IP, and a wrong password or two in them is fine: before every test,
+ *       {@link #forgetFailedLoginsFromMockMvcsIp()} resets its count, so failures can never add up across tests
+ *       until they block the logins of all tests that follow.</li>
  * </ul>
  *
  * <h2>Background work</h2>
@@ -83,11 +83,11 @@ public abstract class AbstractIntegrationTest {
     /** The password {@link #registerAndLogin} and {@link #registerNewUser} register with. */
     protected static final String REGISTERED_PASSWORD = "password123";
 
-    /** Where MockMvc sends every request from, unless a test chooses another address with {@link #from}. */
-    protected static final String MOCK_MVC_ADDRESS = "127.0.0.1";
+    /** Where MockMvc sends every request from, unless a test chooses another IP with {@link #fromIp}. */
+    protected static final String MOCK_MVC_CLIENT_IP = "127.0.0.1";
 
-    /** Hands out 10.0.0.1, 10.0.0.2, ...: the database is new in every test run, so no address has a history. */
-    private static final AtomicInteger ADDRESSES_HANDED_OUT = new AtomicInteger();
+    /** Numbers the IPs handed out: the database is new in every test run, so no IP has a history. */
+    private static final AtomicInteger IPS_HANDED_OUT = new AtomicInteger();
 
     /** lock_timeout is 2 s in application-test.yml: a request must be seen waiting well before it gives up. */
     private static final Duration SEEN_WAITING_WITHIN = Duration.ofSeconds(1);
@@ -116,7 +116,7 @@ public abstract class AbstractIntegrationTest {
             "axllent/mailpit@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d";
 
     /**
-     * Catches every email the application sends. Tests read the emails to an address with
+     * Catches every email the application sends. Tests read the emails to an email address with
      * {@code MAILPIT.emailsTo(email)}; every test registers emails of its own ({@link #uniqueEmail()}), so it sees
      * only its own emails, even while emails of an earlier test are still arriving. So the mailbox is never emptied.
      */
@@ -156,10 +156,10 @@ public abstract class AbstractIntegrationTest {
     /** Runs the requests of {@link #sendInBackground}; a new one for every test. */
     private final ExecutorService background = Executors.newCachedThreadPool();
 
-    /** See "Client addresses" above: every test starts with no failed logins counted for MockMvc's address. */
+    /** See "Client IPs" above: every test starts with no failed logins counted for MockMvc's IP. */
     @BeforeEach
-    void forgetFailedLoginsFromMockMvcsAddress() {
-        jdbcClient.sql("DELETE FROM failed_logins WHERE ip = ?").param(MOCK_MVC_ADDRESS).update();
+    void forgetFailedLoginsFromMockMvcsIp() {
+        jdbcClient.sql("DELETE FROM failed_logins WHERE ip = ?").param(MOCK_MVC_CLIENT_IP).update();
     }
 
     @AfterEach
@@ -172,44 +172,53 @@ public abstract class AbstractIntegrationTest {
         backgroundTasks.awaitAllFinished();
     }
 
-    // --- client addresses ---
+    // --- client IPs ---
 
-    /** A client address no other request of this test run has come from, such as "10.0.0.7". */
-    protected static String uniqueAddress() {
-        int n = ADDRESSES_HANDED_OUT.incrementAndGet();
-        return "10.%d.%d.%d".formatted(n >> 16 & 0xFF, n >> 8 & 0xFF, n & 0xFF);
+    /** An IPv4 address no other request of this test run has come from: 10.0.0.1, 10.0.0.2, ... */
+    protected static String uniqueClientIp() {
+        int n = IPS_HANDED_OUT.incrementAndGet();
+        return "10.%d.%d.%d".formatted((n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF);
     }
 
     /**
-     * Sends a MockMvc request from this client address instead of {@value #MOCK_MVC_ADDRESS}, as a request from
-     * another machine would arrive, e.g. {@code post("/api/auth/password-reset").with(from(address))}.
+     * The first four groups of an IPv6 /64 network no other request of this test run has come from, such as
+     * "2001:db8:0:7" (2001:db8::/32 is reserved for documentation). Append the rest, e.g. {@code network + "::1"}.
      */
-    protected static RequestPostProcessor from(String clientAddress) {
+    protected static String uniqueIpv6Network() {
+        int n = IPS_HANDED_OUT.incrementAndGet();
+        return "2001:db8:%x:%x".formatted((n >> 16) & 0xFFFF, n & 0xFFFF);
+    }
+
+    /**
+     * Sends a MockMvc request from this client IP instead of {@value #MOCK_MVC_CLIENT_IP}, as a request from another
+     * machine would arrive, e.g. {@code post("/api/auth/password-reset").with(fromIp(clientIp))}.
+     */
+    protected static RequestPostProcessor fromIp(String clientIp) {
         return request -> {
-            request.setRemoteAddr(clientAddress);
+            request.setRemoteAddr(clientIp);
             return request;
         };
     }
 
     // --- users and rooms ---
 
-    /** Sends a login request from MockMvc's address; the caller checks the response. */
+    /** Sends a login request from MockMvc's IP; the caller checks the response. */
     protected ResultActions postLogin(String email, String password) throws Exception {
-        return postLoginFrom(MOCK_MVC_ADDRESS, email, password);
+        return postLoginFrom(MOCK_MVC_CLIENT_IP, email, password);
     }
 
-    /** Sends a login request from the given client address; the caller checks the response. */
-    protected ResultActions postLoginFrom(String clientAddress, String email, String password) throws Exception {
+    /** Sends a login request from the given client IP; the caller checks the response. */
+    protected ResultActions postLoginFrom(String clientIp, String email, String password) throws Exception {
         return mockMvc.perform(post("/api/auth/login")
-                .with(from(clientAddress))
+                .with(fromIp(clientIp))
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(credentialsJson(email, password)));
     }
 
-    /** Sends this many logins with a wrong password from the address, and expects each to be answered 401. */
-    protected void failLoginsFrom(String clientAddress, String email, int times) throws Exception {
+    /** Sends this many logins with a wrong password from the IP, and expects each to be answered 401. */
+    protected void failLoginsFrom(String clientIp, String email, int times) throws Exception {
         for (int i = 0; i < times; i++) {
-            postLoginFrom(clientAddress, email, "wrong-password")
+            postLoginFrom(clientIp, email, "wrong-password")
                     .andExpect(status().isUnauthorized());
         }
     }

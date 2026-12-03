@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.authentication.BadCredentialsException;
@@ -36,7 +38,8 @@ import com.dokadako.booking.user.UserRepository;
  * Login must not reveal which emails are registered: an unknown email costs a password check like a known one
  * and fails with the same error as a wrong password. Response times are not measured here, because such a test
  * would be flaky; it is enough that both paths call the encoder, with hashes of the same algorithm and cost.
- * Every failed login is counted against the client's address, and a blocked address is refused first.
+ * Every attempt is counted against the client's IP before the password is checked (LoginThrottle.reserveAttempt),
+ * a blocked IP is refused right there, and a successful login forgives only its own email's failures.
  */
 @ExtendWith(MockitoExtension.class)
 class AuthServiceTest {
@@ -54,8 +57,8 @@ class AuthServiceTest {
     /** The message clients see, spelled out here so that changing it is a deliberate decision. */
     private static final String INVALID_CREDENTIALS = "Invalid email or password";
 
-    /** The address the login comes from, as the controller reads it from the connection. */
-    private static final String CLIENT_ADDRESS = "203.0.113.7";
+    /** The IP the login comes from, as the controller reads it from the connection. */
+    private static final String CLIENT_IP = "203.0.113.7";
 
     @Mock
     private UserRepository userRepository;
@@ -66,7 +69,7 @@ class AuthServiceTest {
     @Mock
     private TokenService tokenService;
 
-    /** Counts failed logins per address in the database; see LoginThrottleIntegrationTest. */
+    /** Counts failed logins per IP in the database; see LoginThrottleIntegrationTest. */
     @Mock
     private LoginThrottle loginThrottle;
 
@@ -134,10 +137,11 @@ class AuthServiceTest {
         givenNoUserWith(UNKNOWN_EMAIL);
 
         // when
-        catchThrowable(() -> service.login(loginRequest(UNKNOWN_EMAIL, PASSWORD), CLIENT_ADDRESS));
+        catchThrowable(() -> service.login(loginRequest(UNKNOWN_EMAIL, PASSWORD), CLIENT_IP));
 
         // then: checking the dummy hash takes as long as checking a real one, e.g. both "{bcrypt}$2a$10$..."
-        assertThat(algorithmAndCost(hashCheckedBy(applicationsEncoder))).isEqualTo(algorithmAndCost(realHash));
+        assertThat(algorithmAndCost(hashCheckedBy(applicationsEncoder))).as("algorithm and cost of the hash checked")
+                .isEqualTo(algorithmAndCost(realHash));
     }
 
     @Test
@@ -166,28 +170,55 @@ class AuthServiceTest {
         AuthDtos.TokenResponse response = logIn(KNOWN_EMAIL, PASSWORD);
 
         // then
-        assertThat(response).isSameAs(issued);
+        assertThat(response).as("response").isSameAs(issued);
     }
 
-    // --- failed logins per client address ---
+    // --- failed logins per client IP ---
 
     @Test
-    void shouldRefuseABlockedAddressWithoutCheckingThePassword() {
-        // given: the address has failed 5 times
-        doThrow(new TooManyRequestsException(LoginThrottle.BLOCKED)).when(loginThrottle).checkNotBlocked(CLIENT_ADDRESS);
+    void shouldRefuseABlockedIpWithoutCheckingThePassword() {
+        // given: the IP has failed 5 times
+        doThrow(new TooManyRequestsException(LoginThrottle.BLOCKED_MESSAGE))
+                .when(loginThrottle).reserveAttempt(CLIENT_IP, KNOWN_EMAIL);
 
         // when / then: refused even before the user is looked up
         assertThatThrownBy(() -> logIn(KNOWN_EMAIL, PASSWORD))
                 .isExactlyInstanceOf(TooManyRequestsException.class)
-                .hasMessage(LoginThrottle.BLOCKED);
-        // BCrypt never runs, so guessing on costs the server no CPU; and the refusal is not counted as a failure
+                .hasMessage(LoginThrottle.BLOCKED_MESSAGE);
+        // BCrypt never runs, so guessing on costs the server no CPU
         verify(passwordEncoder, never()).matches(any(), any());
         verifyNoInteractions(userRepository, tokenService);
-        verify(loginThrottle, never()).recordFailure(any());
     }
 
     @Test
-    void shouldCountAWrongPasswordAsAFailureOfTheClientsAddress() {
+    void shouldCountTheAttemptBeforeCheckingThePassword() {
+        // given
+        givenUserWith(KNOWN_EMAIL);
+        when(passwordEncoder.matches(PASSWORD, USERS_PASSWORD_HASH)).thenReturn(true);
+
+        // when
+        logIn(KNOWN_EMAIL, PASSWORD);
+
+        // then: counted first, so parallel guesses cannot all pass while their passwords are checked
+        InOrder order = inOrder(loginThrottle, passwordEncoder);
+        order.verify(loginThrottle).reserveAttempt(CLIENT_IP, KNOWN_EMAIL);
+        order.verify(passwordEncoder).matches(PASSWORD, USERS_PASSWORD_HASH);
+    }
+
+    @Test
+    void shouldCountTheAttemptUnderTheEmailAsItIsStored() {
+        // given: typed with capitals and spaces, stored trimmed and lower-cased (Emails.normalize)
+        givenNoUserWith(KNOWN_EMAIL);
+
+        // when
+        catchThrowable(() -> logIn("  User@Test.LOCAL ", PASSWORD));
+
+        // then: otherwise "User@..." and "user@..." would be counted, and forgiven, separately
+        verify(loginThrottle).reserveAttempt(CLIENT_IP, KNOWN_EMAIL);
+    }
+
+    @Test
+    void shouldLeaveAWrongPasswordCounted() {
         // given
         givenUserWith(KNOWN_EMAIL);
         when(passwordEncoder.matches("wrong-password", USERS_PASSWORD_HASH)).thenReturn(false);
@@ -196,13 +227,13 @@ class AuthServiceTest {
         Throwable failure = catchThrowable(() -> logIn(KNOWN_EMAIL, "wrong-password"));
 
         // then
-        assertThat(failure).isExactlyInstanceOf(BadCredentialsException.class);
-        verify(loginThrottle).recordFailure(CLIENT_ADDRESS);
-        verify(loginThrottle, never()).clearFailures(any());
+        assertThat(failure).as("failure").isExactlyInstanceOf(BadCredentialsException.class);
+        verify(loginThrottle).reserveAttempt(CLIENT_IP, KNOWN_EMAIL);
+        verify(loginThrottle, never()).forgiveFailures(any(), any());
     }
 
     @Test
-    void shouldCountAnUnknownEmailAsAFailureOfTheClientsAddress() {
+    void shouldLeaveAnUnknownEmailCounted() {
         // given
         givenNoUserWith(UNKNOWN_EMAIL);
 
@@ -210,25 +241,27 @@ class AuthServiceTest {
         Throwable failure = catchThrowable(() -> logIn(UNKNOWN_EMAIL, PASSWORD));
 
         // then: guessing emails counts as much as guessing passwords
-        assertThat(failure).isExactlyInstanceOf(BadCredentialsException.class);
-        verify(loginThrottle).recordFailure(CLIENT_ADDRESS);
+        assertThat(failure).as("failure").isExactlyInstanceOf(BadCredentialsException.class);
+        verify(loginThrottle).reserveAttempt(CLIENT_IP, UNKNOWN_EMAIL);
+        verify(loginThrottle, never()).forgiveFailures(any(), any());
     }
 
     @Test
-    void shouldCountAPasswordOfMoreThan72BytesAsAFailureOfTheClientsAddress() {
-        // given: rejected without a lookup or a password check (see the test above), but still a failed login
+    void shouldLeaveAPasswordOfMoreThan72BytesCounted() {
+        // given: rejected without a lookup or a password check (see above), but still a failed login
         String tooLong = "a".repeat(73);
 
         // when
         Throwable failure = catchThrowable(() -> logIn(KNOWN_EMAIL, tooLong));
 
         // then
-        assertThat(failure).isExactlyInstanceOf(BadCredentialsException.class);
-        verify(loginThrottle).recordFailure(CLIENT_ADDRESS);
+        assertThat(failure).as("failure").isExactlyInstanceOf(BadCredentialsException.class);
+        verify(loginThrottle).reserveAttempt(CLIENT_IP, KNOWN_EMAIL);
+        verify(loginThrottle, never()).forgiveFailures(any(), any());
     }
 
     @Test
-    void shouldClearTheFailuresOfTheClientsAddressAfterTheRightPassword() {
+    void shouldForgiveOnlyTheFailuresOfTheEmailThatLoggedIn() {
         // given
         givenUserWith(KNOWN_EMAIL);
         when(passwordEncoder.matches(PASSWORD, USERS_PASSWORD_HASH)).thenReturn(true);
@@ -236,16 +269,17 @@ class AuthServiceTest {
         // when
         logIn(KNOWN_EMAIL, PASSWORD);
 
-        // then
-        verify(loginThrottle).clearFailures(CLIENT_ADDRESS);
-        verify(loginThrottle, never()).recordFailure(any());
+        // then: not the whole IP's (LoginThrottle.unblock), or logging into one's own account would wipe out
+        // failures against others
+        verify(loginThrottle).forgiveFailures(CLIENT_IP, KNOWN_EMAIL);
+        verify(loginThrottle, never()).unblock(any());
     }
 
     // --- helpers ---
 
-    /** Logs in from {@link #CLIENT_ADDRESS}. */
+    /** Logs in from {@link #CLIENT_IP}. */
     private AuthDtos.TokenResponse logIn(String email, String password) {
-        return authService.login(loginRequest(email, password), CLIENT_ADDRESS);
+        return authService.login(loginRequest(email, password), CLIENT_IP);
     }
 
     private void givenNoUserWith(String email) {

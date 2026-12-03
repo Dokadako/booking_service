@@ -12,6 +12,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 class AdminPropertiesTest {
@@ -26,13 +27,13 @@ class AdminPropertiesTest {
 
     @Test
     void shouldBeSetWithEmailAndPassword() {
-        assertThat(new AdminProperties(EMAIL, PASSWORD).isSet()).isTrue();
+        assertThat(adminSettings(EMAIL, PASSWORD).isSet()).as("set").isTrue();
     }
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("neitherEmailNorPassword")
     void shouldNotBeSetWithNeitherEmailNorPassword(String description, String email, String password) {
-        assertThat(new AdminProperties(email, password).isSet()).isFalse();
+        assertThat(adminSettings(email, password).isSet()).as("set").isFalse();
     }
 
     static Stream<Arguments> neitherEmailNorPassword() {
@@ -46,7 +47,7 @@ class AdminPropertiesTest {
     @NullAndEmptySource
     @ValueSource(strings = "   ")
     void shouldRejectEmailWithoutPassword(String password) {
-        assertThatThrownBy(() -> new AdminProperties(EMAIL, password))
+        assertThatThrownBy(() -> adminSettings(EMAIL, password))
                 .isExactlyInstanceOf(IllegalArgumentException.class)
                 .hasMessage("ADMIN_EMAIL is set but ADMIN_PASSWORD is not");
     }
@@ -55,7 +56,7 @@ class AdminPropertiesTest {
     @NullAndEmptySource
     @ValueSource(strings = "   ")
     void shouldRejectPasswordWithoutEmail(String email) {
-        assertThatThrownBy(() -> new AdminProperties(email, PASSWORD))
+        assertThatThrownBy(() -> adminSettings(email, PASSWORD))
                 .isExactlyInstanceOf(IllegalArgumentException.class)
                 .hasMessage("ADMIN_PASSWORD is set but ADMIN_EMAIL is not");
     }
@@ -64,20 +65,20 @@ class AdminPropertiesTest {
 
     @Test
     void shouldRejectPasswordShorterThan12Characters() {
-        assertThatThrownBy(() -> new AdminProperties(EMAIL, "a".repeat(11)))
+        assertThatThrownBy(() -> adminSettings(EMAIL, "a".repeat(11)))
                 .isExactlyInstanceOf(IllegalArgumentException.class)
                 .hasMessage("ADMIN_PASSWORD must be at least 12 characters");
     }
 
     @Test
     void shouldAcceptPasswordOfExactly12Characters() {
-        assertThat(new AdminProperties(EMAIL, "a".repeat(12)).password()).hasSize(12);
+        assertThat(adminSettings(EMAIL, "a".repeat(12)).password()).as("password").hasSize(12);
     }
 
     @Test
     void shouldRejectPasswordOfMoreThan72Bytes() {
         // 72 characters, but 73 bytes: more than BCrypt reads
-        assertThatThrownBy(() -> new AdminProperties(EMAIL, "a".repeat(71) + TWO_BYTE_CHARACTER))
+        assertThatThrownBy(() -> adminSettings(EMAIL, "a".repeat(71) + TWO_BYTE_CHARACTER))
                 .isExactlyInstanceOf(IllegalArgumentException.class)
                 .hasMessage("ADMIN_PASSWORD must be at most 72 bytes");
     }
@@ -85,7 +86,7 @@ class AdminPropertiesTest {
     @Test
     void shouldAcceptPasswordOfExactly72Bytes() {
         // 36 two-byte characters
-        assertThat(new AdminProperties(EMAIL, TWO_BYTE_CHARACTER.repeat(36)).isSet()).isTrue();
+        assertThat(adminSettings(EMAIL, TWO_BYTE_CHARACTER.repeat(36)).isSet()).as("set").isTrue();
     }
 
     // --- at startup ---
@@ -95,9 +96,43 @@ class AdminPropertiesTest {
         new ApplicationContextRunner()
                 .withUserConfiguration(AdminSettings.class)
                 .withPropertyValues("app.admin.email=" + EMAIL)
-                .run(context -> assertThat(context).hasFailed()
+                .run(context -> assertThat(context).as("context").hasFailed()
                         .getFailure().rootCause()
                         .hasMessage("ADMIN_EMAIL is set but ADMIN_PASSWORD is not"));
+    }
+
+    // --- rotating the password ---
+
+    @Test
+    void shouldNotRotateThePasswordUnlessAdminPasswordRotateIsSet() {
+        applicationYmlWith("ADMIN_EMAIL=" + EMAIL, "ADMIN_PASSWORD=" + PASSWORD)
+                .run(context -> assertThat(context.getBean(AdminProperties.class).rotatePassword())
+                        .as("rotate password").isFalse());
+    }
+
+    @Test
+    void shouldRotateThePasswordWhenAdminPasswordRotateIsTrue() {
+        applicationYmlWith("ADMIN_EMAIL=" + EMAIL, "ADMIN_PASSWORD=" + PASSWORD, "ADMIN_PASSWORD_ROTATE=true")
+                .run(context -> assertThat(context.getBean(AdminProperties.class).rotatePassword())
+                        .as("rotate password").isTrue());
+    }
+
+    // --- helpers ---
+
+    /** Settings without ADMIN_PASSWORD_ROTATE, which none of the checks above depends on. */
+    private static AdminProperties adminSettings(String email, String password) {
+        return new AdminProperties(email, password, false);
+    }
+
+    /**
+     * Binds the settings from the real src/main/resources/application.yml, where they come from environment
+     * variables, with only these variables set.
+     */
+    private static ApplicationContextRunner applicationYmlWith(String... environmentVariables) {
+        return new ApplicationContextRunner()
+                .withInitializer(new ConfigDataApplicationContextInitializer())
+                .withUserConfiguration(AdminSettings.class)
+                .withPropertyValues(environmentVariables);
     }
 
     @EnableConfigurationProperties(AdminProperties.class)

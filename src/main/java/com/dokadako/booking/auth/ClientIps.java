@@ -17,18 +17,28 @@ import java.util.regex.Pattern;
  */
 final class ClientIps {
 
+    private static final String UNKNOWN = "unknown";
     private static final Pattern IPV4 = Pattern.compile("\\d{1,3}(\\.\\d{1,3}){3}");
+    /** Only characters an IPv6 literal can have (hex digits, ':', '.', an optional %zone id). */
+    private static final Pattern IPV6_CHARACTERS = Pattern.compile("[0-9A-Fa-f:.]+(%[0-9A-Za-z_.-]+)?");
+    /** A key this class already made from an IPv6 address. */
+    private static final Pattern IPV6_KEY = Pattern.compile("[0-9a-f]{4}(:[0-9a-f]{4}){3}::/64");
 
     private ClientIps() {
     }
 
+    /**
+     * The key for a client IP. A key passed in again comes back unchanged, so code may store keys and pass them
+     * back here (a stored IPv6 key such as "2001:0db8:0000:0007::/64" is not an IP literal any more).
+     */
     static String key(String ip) {
-        if (IPV4.matcher(ip).matches()) {
+        if (IPV4.matcher(ip).matches() || IPV6_KEY.matcher(ip).matches() || UNKNOWN.equals(ip)) {
             return ip;
         }
-        if (ip.contains(":")) {
+        if (ip.contains(":") && IPV6_CHARACTERS.matcher(ip).matches()) {
             try {
-                // Text with ':' is parsed as an IPv6 literal, never looked up in DNS.
+                // Starting with a hex digit or ':' and containing ':', the text is parsed as an IPv6 literal and
+                // never sent to DNS (InetAddress resolves names only for text that cannot be a literal).
                 InetAddress address = InetAddress.getByName(ip);
                 if (address instanceof Inet4Address) {
                     return address.getHostAddress();
@@ -39,7 +49,7 @@ final class ClientIps {
             }
         }
         // The servlet container always gives an IP address; anything else shares one key rather than failing.
-        return "unknown";
+        return UNKNOWN;
     }
 
     private static String ipv6Prefix64(byte[] bytes) {

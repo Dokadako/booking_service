@@ -22,8 +22,10 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -33,6 +35,7 @@ class AdminInitializerTest {
 
     private static final Instant NOW = Instant.parse("2030-06-03T10:00:00Z");
     private static final String EMAIL = "admin@example.com";
+    private static final long ADMIN_ID = 1L;
     private static final String PASSWORD = "admin-password-1";
 
     private static final String OTHER_ADMINS_WARNING = "Other admin accounts exist besides ADMIN_EMAIL";
@@ -47,6 +50,9 @@ class AdminInitializerTest {
     @Mock
     private PlatformTransactionManager transactionManager;
 
+    @Mock
+    private ApplicationEventPublisher events;
+
     @Test
     void shouldCreateAdminWithNormalizedEmail() {
         // given
@@ -57,9 +63,9 @@ class AdminInitializerTest {
 
         // then
         User saved = savedUser();
-        assertThat(saved.getEmail()).isEqualTo("admin@example.com");
-        assertThat(saved.getRole()).isEqualTo(Role.ADMIN);
-        assertThat(saved.getCreatedAt()).isEqualTo(NOW);
+        assertThat(saved.getEmail()).as("email").isEqualTo("admin@example.com");
+        assertThat(saved.getRole()).as("role").isEqualTo(Role.ADMIN);
+        assertThat(saved.getCreatedAt()).as("created at").isEqualTo(NOW);
         assertThat(passwordEncoder.matches(PASSWORD, saved.getPasswordHash()))
                 .as("ADMIN_PASSWORD matches the stored hash").isTrue();
     }
@@ -79,18 +85,59 @@ class AdminInitializerTest {
     }
 
     @Test
-    void shouldChangeTheHashOfExistingAdminWhenThePasswordDiffers() {
-        // given: the admin was created with another ADMIN_PASSWORD
-        User admin = givenStoredUser(Role.ADMIN, "old-admin-password");
+    void shouldKeepTheExistingAdminsPasswordWhenAdminPasswordDiffers(CapturedOutput output) {
+        // given: the admin's password was changed since, e.g. by a reset after the old one leaked
+        User admin = givenStoredUser(Role.ADMIN, "password-set-by-a-reset");
+        String hashBefore = admin.getPasswordHash();
 
         // when
         startWith(EMAIL, PASSWORD);
+
+        // then: overwriting it on every start would undo that reset
+        assertThat(admin.getPasswordHash()).as("password hash").isEqualTo(hashBefore);
+        verifyNoInteractions(events);
+        assertThat(output.getOut()).as("log")
+                .containsPattern("INFO.*Admin user admin@example.com has a password other than ADMIN_PASSWORD")
+                .contains("Set ADMIN_PASSWORD_ROTATE=true for one restart to replace it.");
+    }
+
+    @Test
+    void shouldReplaceTheExistingAdminsPasswordWhenRotating() {
+        // given
+        User admin = givenStoredUser(Role.ADMIN, "old-admin-password");
+
+        // when
+        startRotatingTo(EMAIL, PASSWORD);
 
         // then: the entity is managed, so the transaction's commit writes the change
         assertThat(passwordEncoder.matches(PASSWORD, admin.getPasswordHash()))
                 .as("new ADMIN_PASSWORD matches the hash").isTrue();
         assertThat(passwordEncoder.matches("old-admin-password", admin.getPasswordHash()))
                 .as("old ADMIN_PASSWORD matches the hash").isFalse();
+    }
+
+    @Test
+    void shouldAnnounceTheRotatedPasswordSoOpenResetLinksAreUsedUp() {
+        // given
+        givenStoredUser(Role.ADMIN, "old-admin-password");
+
+        // when
+        startRotatingTo(EMAIL, PASSWORD);
+
+        // then: a link emailed before must not set the password back (see AdminInitializerIntegrationTest)
+        verify(events).publishEvent(new PasswordChanged(ADMIN_ID));
+    }
+
+    @Test
+    void shouldAnnounceNothingWhenRotatingToTheSamePassword() {
+        // given
+        givenStoredUser(Role.ADMIN, PASSWORD);
+
+        // when
+        startRotatingTo(EMAIL, PASSWORD);
+
+        // then
+        verifyNoInteractions(events);
     }
 
     @Test
@@ -127,7 +174,7 @@ class AdminInitializerTest {
         startWith(EMAIL, PASSWORD);
 
         // then
-        assertThat(output).contains(OTHER_ADMINS_WARNING + ": [old-admin@example.com]");
+        assertThat(output).as("log").contains(OTHER_ADMINS_WARNING + ": [old-admin@example.com]");
     }
 
     @Test
@@ -140,21 +187,31 @@ class AdminInitializerTest {
         startWith(EMAIL, PASSWORD);
 
         // then
-        assertThat(output).doesNotContain(OTHER_ADMINS_WARNING);
+        assertThat(output).as("log").doesNotContain(OTHER_ADMINS_WARNING);
     }
 
     // --- helpers ---
 
     /** Runs the initializer as the application does at startup, with ADMIN_EMAIL and ADMIN_PASSWORD set so. */
     private void startWith(String email, String password) {
-        new AdminInitializer(new AdminProperties(email, password), userRepository, passwordEncoder,
-                new TransactionTemplate(transactionManager), Clock.fixed(NOW, ZoneOffset.UTC))
+        start(new AdminProperties(email, password, false));
+    }
+
+    /** As {@link #startWith}, with ADMIN_PASSWORD_ROTATE=true as well. */
+    private void startRotatingTo(String email, String password) {
+        start(new AdminProperties(email, password, true));
+    }
+
+    private void start(AdminProperties settings) {
+        new AdminInitializer(settings, userRepository, passwordEncoder, new TransactionTemplate(transactionManager),
+                events, Clock.fixed(NOW, ZoneOffset.UTC))
                 .afterSingletonsInstantiated();
     }
 
-    /** A user stored earlier under EMAIL, with the hash of the given password. */
+    /** A user stored earlier under EMAIL, with id {@link #ADMIN_ID} and the hash of the given password. */
     private User givenStoredUser(Role role, String password) {
         User user = new User(EMAIL, passwordEncoder.encode(password), role, NOW.minus(Duration.ofDays(30)));
+        ReflectionTestUtils.setField(user, "id", ADMIN_ID);
         when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(user));
         return user;
     }

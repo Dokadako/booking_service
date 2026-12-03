@@ -3,16 +3,19 @@ package com.dokadako.booking;
 import static org.awaitility.Awaitility.await;
 
 import java.time.Duration;
+import java.util.concurrent.RunnableScheduledFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.springframework.boot.test.context.TestComponent;
 import org.springframework.core.task.TaskDecorator;
 
 /**
- * Counts the tasks the application runs in the background ({@code @Async}, e.g. PasswordResetService.request), so
- * a test can wait until all of them have finished. Spring Boot hands a TaskDecorator bean to its task executor, which
- * calls it on the thread that submits the task: a request's background task is counted before the request has been
- * answered, so once this count is back to zero its work is done, email included.
+ * Counts the tasks the application runs in the background ({@code @Async}, e.g. PasswordResetService.requestReset),
+ * so a test can wait until all of them have finished. The executors (Spring Boot's and BackgroundWorkConfig's
+ * password reset executor) take a TaskDecorator bean and call it on the thread that submits the task: a request's
+ * background task is counted before the request has been answered, so once this count is back to zero its work is
+ * done, email included. A task the reset executor drops because its queue is full would stay counted; no test here
+ * fills that queue of 100.
  */
 @TestComponent
 public class BackgroundTasks implements TaskDecorator {
@@ -24,6 +27,12 @@ public class BackgroundTasks implements TaskDecorator {
 
     @Override
     public Runnable decorate(Runnable task) {
+        if (task instanceof RunnableScheduledFuture<?>) {
+            // Spring Boot's task scheduler takes this decorator too. A scheduled job, such as the daily
+            // LoginDataCleanup, waits for its time, not for a request: counting it would keep this count above zero
+            // until the job runs.
+            return task;
+        }
         unfinished.incrementAndGet();
         return () -> {
             try {

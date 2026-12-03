@@ -43,9 +43,9 @@ public class MailpitContainer extends GenericContainer<MailpitContainer> {
     public record Email(String from, String to, String subject, String text) {
     }
 
-    /** Every email Mailpit has received for this address so far, oldest first. */
-    public List<Email> emailsTo(String address) {
-        String query = URLEncoder.encode("to:\"" + address + "\"", StandardCharsets.UTF_8);
+    /** Every email Mailpit has received for this email address so far, oldest first. */
+    public List<Email> emailsTo(String emailAddress) {
+        String query = URLEncoder.encode("to:\"" + emailAddress + "\"", StandardCharsets.UTF_8);
         List<String> newestFirst = JsonPath.read(get("/api/v1/search?query=" + query), "$.messages[*].ID");
         return newestFirst.reversed().stream()
                 .map(id -> emailIn(get("/api/v1/message/" + id)))

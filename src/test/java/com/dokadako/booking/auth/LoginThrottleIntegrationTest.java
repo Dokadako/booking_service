@@ -5,82 +5,78 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.dokadako.booking.AbstractIntegrationTest;
 
 /**
- * After 5 failed logins in a row from one client address, logins from it are refused with 429, even with the right
- * password. Every test sends its logins from an address of its own, so the failures it counts are only its own (see
- * "Client addresses" in AbstractIntegrationTest).
+ * Once the failed logins from one client IP add up to 5, logins from it are refused with 429, even with the right
+ * password. Failures are kept per (IP, email tried), so a successful login forgives only its own. Every test sends its
+ * logins from an IP of its own, so the failures it counts are only its own (see "Client IPs" in AbstractIntegrationTest).
  */
 class LoginThrottleIntegrationTest extends AbstractIntegrationTest {
 
+    private static final String OK = HttpStatus.OK.toString();
     private static final String UNAUTHORIZED = HttpStatus.UNAUTHORIZED.toString();
+    private static final String TOO_MANY_REQUESTS = HttpStatus.TOO_MANY_REQUESTS.toString();
 
-    private final String address = uniqueAddress();
+    @Autowired
+    private AdvisoryLocks advisoryLocks;
+
+    @Autowired
+    private TransactionTemplate transactions;
+
+    private final String clientIp = uniqueClientIp();
+
+    // --- the limit ---
 
     @Test
-    void shouldRefuseTheRightPasswordFromAnAddressWithFiveFailures() throws Exception {
+    void shouldRefuseTheRightPasswordFromAnIpWithFiveFailures() throws Exception {
         // given
         String email = registerNewUser();
-        failLoginsFrom(address, email, 5);
+        failLoginsFrom(clientIp, email, 5);
 
         // when / then
-        postLoginFrom(address, email, REGISTERED_PASSWORD)
+        postLoginFrom(clientIp, email, REGISTERED_PASSWORD)
                 .andExpect(status().isTooManyRequests())
-                .andExpect(jsonPath("$.detail").value(LoginThrottle.BLOCKED));
+                .andExpect(jsonPath("$.detail").value(LoginThrottle.BLOCKED_MESSAGE));
     }
 
     @Test
-    void shouldStartCountingFromZeroAfterASuccessfulLogin() throws Exception {
-        // given: four failures, one short of the block, then the right password
+    void shouldAddUpTheFailuresAgainstDifferentEmails() throws Exception {
+        // given: guesses spread over several accounts, as when trying one password against many
         String email = registerNewUser();
-        failLoginsFrom(address, email, 4);
-        postLoginFrom(address, email, REGISTERED_PASSWORD)
-                .andExpect(status().isOk());
+        failLoginsFrom(clientIp, uniqueEmail(), 2);
+        failLoginsFrom(clientIp, uniqueEmail(), 2);
+        failLoginsFrom(clientIp, uniqueEmail(), 1);
 
-        // when / then: the four no longer count, so five more failures are still answered as wrong passwords ...
-        failLoginsFrom(address, email, 5);
-        // ... and only now is the address blocked
-        postLoginFrom(address, email, REGISTERED_PASSWORD)
+        // when / then
+        postLoginFrom(clientIp, email, REGISTERED_PASSWORD)
                 .andExpect(status().isTooManyRequests());
     }
 
     @Test
-    void shouldLetOtherAddressesLogInWhileOneIsBlocked() throws Exception {
+    void shouldLetOtherIpsLogInWhileOneIsBlocked() throws Exception {
         // given
         String email = registerNewUser();
-        failLoginsFrom(address, email, 5);
+        failLoginsFrom(clientIp, email, 5);
 
-        // when / then: the count is per address, never per account
-        postLoginFrom(uniqueAddress(), email, REGISTERED_PASSWORD)
+        // when / then: the count is per IP, never per account
+        postLoginFrom(uniqueClientIp(), email, REGISTERED_PASSWORD)
                 .andExpect(status().isOk());
-    }
-
-    @Test
-    void shouldNotTrustXForwardedForUnlessConfiguredForAProxy() throws Exception {
-        // given: a blocked client claims another address, in the header a reverse proxy would set
-        String email = registerNewUser();
-        failLoginsFrom(address, email, 5);
-
-        // when / then: FORWARD_HEADERS_STRATEGY is "none" by default, so the header cannot dodge the block
-        mockMvc.perform(post("/api/auth/login")
-                        .with(from(address))
-                        .header("X-Forwarded-For", uniqueAddress())
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email": "%s", "password": "%s"}
-                                """.formatted(email, REGISTERED_PASSWORD)))
-                .andExpect(status().isTooManyRequests());
     }
 
     @Test
@@ -89,59 +85,187 @@ class LoginThrottleIntegrationTest extends AbstractIntegrationTest {
         String email = registerNewUser();
 
         // when
-        postLoginFrom(address, email, "a".repeat(73))
+        postLoginFrom(clientIp, email, "a".repeat(73))
                 .andExpect(status().isUnauthorized());
 
         // then
-        assertThat(failuresCountedFor(address)).isEqualTo(1);
+        assertThat(failuresCountedFor(clientIp, email)).as("failures counted for the email").isEqualTo(1);
+    }
+
+    // --- a successful login ---
+
+    @Test
+    void shouldNotLetALoginToOnesOwnAccountWipeOutFailuresAgainstAnother() throws Exception {
+        // given: four guesses at someone else's password, then a login to one's own account, from the same IP
+        String victim = registerNewUser();
+        String attacker = registerNewUser();
+        failLoginsFrom(clientIp, victim, 4);
+        postLoginFrom(clientIp, attacker, REGISTERED_PASSWORD)
+                .andExpect(status().isOk());
+
+        // when: a fifth guess, still answered as a wrong password
+        failLoginsFrom(clientIp, victim, 1);
+
+        // then: the four guesses still count, so the IP is blocked now. When a successful login cleared the whole
+        // IP, guessing four times, logging in and guessing again worked forever
+        postLoginFrom(clientIp, attacker, REGISTERED_PASSWORD)
+                .andExpect(status().isTooManyRequests());
     }
 
     @Test
-    void shouldCountEveryOneOfTenFailuresThatArriveAtOnce() throws Exception {
+    void shouldForgiveOnlyTheFailuresOfTheEmailThatLoggedIn() throws Exception {
+        // given: two typos of one's own password, and two guesses at another account
+        String email = registerNewUser();
+        String otherEmail = uniqueEmail();
+        failLoginsFrom(clientIp, email, 2);
+        failLoginsFrom(clientIp, otherEmail, 2);
+
+        // when
+        postLoginFrom(clientIp, email, REGISTERED_PASSWORD)
+                .andExpect(status().isOk());
+
+        // then
+        assertThat(failuresCountedFor(clientIp, email)).as("failures counted for the email that logged in").isZero();
+        assertThat(failuresCountedFor(clientIp, otherEmail)).as("failures counted for the other email").isEqualTo(2);
+    }
+
+    // --- which IP ---
+
+    @Test
+    void shouldCountAllIpv6AddressesOfOneNetworkTogether() throws Exception {
+        // given: five failures from one address of a /64; one client usually has the whole network
+        String network = uniqueIpv6Network();
+        String email = registerNewUser();
+        failLoginsFrom(network + "::1", email, 5);
+
+        // when / then: another address of the same /64 is blocked too ...
+        postLoginFrom(network + ":ffff:ffff:ffff:ffff", email, REGISTERED_PASSWORD)
+                .andExpect(status().isTooManyRequests());
+        // ... but not one of another /64
+        postLoginFrom(uniqueIpv6Network() + "::1", email, REGISTERED_PASSWORD)
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    void shouldCountIpv4WrittenAsIpv6AsTheSameIp() throws Exception {
+        // given: five failures from an IPv4 client, as a dual-stack server reports it
+        String email = registerNewUser();
+        failLoginsFrom("::ffff:" + clientIp, email, 5);
+
+        // when / then
+        postLoginFrom(clientIp, email, REGISTERED_PASSWORD)
+                .andExpect(status().isTooManyRequests());
+    }
+
+    @Test
+    void shouldNotTrustXForwardedForUnlessConfiguredForAProxy() throws Exception {
+        // given: a blocked client claims another IP, in the header a reverse proxy would set
+        String email = registerNewUser();
+        failLoginsFrom(clientIp, email, 5);
+
+        // when / then: FORWARD_HEADERS_STRATEGY is "none" by default, so the header cannot dodge the block
+        mockMvc.perform(post("/api/auth/login")
+                        .with(fromIp(clientIp))
+                        .header("X-Forwarded-For", uniqueClientIp())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"email": "%s", "password": "%s"}
+                                """.formatted(email, REGISTERED_PASSWORD)))
+                .andExpect(status().isTooManyRequests());
+    }
+
+    // --- at the same moment ---
+
+    @Test
+    void shouldCheckOnlyFivePasswordsOfTenGuessesSentAtOnce() throws Exception {
         // given
         String email = registerNewUser();
 
-        // when: ten wrong passwords at once. Another transaction holds the address's counter, so each failure, once
-        // its password has been checked, waits to be counted; when all ten wait, that transaction ends and all ten
-        // are counted at the same moment
-        List<Future<Outcome>> failures = new ArrayList<>();
-        try (OpenTransaction counterHeld = holdTheFailureCounterOf(address)) {
-            for (int i = 0; i < 10; i++) {
-                failures.add(sendInBackground(() -> postLoginFrom(address, email, "wrong-password")));
+        // when: ten wrong passwords from one IP, all released at the same moment
+        List<String> answers = sendAllAtOnce(10, () -> postLoginFrom(clientIp, email, "wrong-password"));
+
+        // then: each attempt was counted before its password was checked, so only five were checked
+        assertThat(answers).as("answers").containsOnly(UNAUTHORIZED, TOO_MANY_REQUESTS);
+        assertThat(Collections.frequency(answers, UNAUTHORIZED)).as("answered as a wrong password").isEqualTo(5);
+        assertThat(failuresCountedFor(clientIp)).as("failures counted for the IP").isEqualTo(5);
+    }
+
+    @Test
+    void shouldLetTheRightPasswordInWhenItTakesTheLastAttemptWhileOthersWait() throws Exception {
+        // given: four failures against another account, one short of the limit
+        String email = registerNewUser();
+        String otherEmail = uniqueEmail();
+        failLoginsFrom(clientIp, otherEmail, 4);
+
+        // when: the right password and four more guesses arrive together, the right one first. Another transaction
+        // holds the IP's lock, which counting an attempt takes, until all five wait for it
+        Future<Outcome> rightPassword;
+        List<Future<Outcome>> guesses = new ArrayList<>();
+        try (HeldAdvisoryLock held = HeldAdvisoryLock.take(advisoryLocks, transactions,
+                AdvisoryLocks.Kind.LOGIN_IP, ClientIps.key(clientIp))) {
+            rightPassword = sendInBackground(() -> postLoginFrom(clientIp, email, REGISTERED_PASSWORD));
+            awaitConnectionsWaitingForALock("the right password waits to be counted", 1);
+            for (int i = 0; i < 4; i++) {
+                guesses.add(sendInBackground(() -> postLoginFrom(clientIp, otherEmail, "wrong-password")));
             }
-            awaitConnectionsWaitingForALock("all ten failures wait to be counted", 10);
+            awaitConnectionsWaitingForALock("the guesses wait too", 5);
         }
 
-        // then: none was lost, as one would be if two read the same count and both wrote count + 1
-        assertThat(statusesOf(failures)).containsOnly(UNAUTHORIZED).hasSize(10);
-        assertThat(failuresCountedFor(address)).isEqualTo(10);
+        // then: the right password took the fifth attempt and got in; while its password was checked, the IP was
+        // at its limit, so the guesses were refused unchecked
+        assertThat(rightPassword.get(10, TimeUnit.SECONDS).status()).as("answer to the right password").isEqualTo(OK);
+        for (Future<Outcome> guess : guesses) {
+            assertThat(guess.get(10, TimeUnit.SECONDS).status()).as("answer to a guess").isEqualTo(TOO_MANY_REQUESTS);
+        }
+        // and its own attempt was forgiven afterwards, leaving the four failures against the other account
+        assertThat(failuresCountedFor(clientIp)).as("failures counted for the IP").isEqualTo(4);
     }
 
     // --- helpers ---
 
-    /** The failed logins the database has counted for the address; 0 when it has none. */
-    private int failuresCountedFor(String clientAddress) {
-        return jdbcClient.sql("SELECT failures FROM failed_logins WHERE ip = ?")
-                .param(clientAddress)
+    /** The failures counted for the IP, over all emails tried from it. */
+    private int failuresCountedFor(String ip) {
+        return jdbcClient.sql("SELECT COALESCE(SUM(failures), 0) FROM failed_logins WHERE ip = ?")
+                .param(ClientIps.key(ip))
+                .query(Integer.class)
+                .single();
+    }
+
+    /** The failures counted for one email tried from the IP; 0 when there are none. */
+    private int failuresCountedFor(String ip, String email) {
+        return jdbcClient.sql("SELECT failures FROM failed_logins WHERE ip = ? AND email_hash = ?")
+                .params(ClientIps.key(ip), Hashes.sha256(email))
                 .query(Integer.class)
                 .optional()
                 .orElse(0);
     }
 
     /**
-     * Inserts the address's row of failed_logins without committing: the first failure would insert that row, so
-     * every failure waits for this transaction to end. Rolled back on close, so the counter then starts from none.
+     * Sends the request this many times, each from its own thread, all released at the same moment; returns how
+     * each one was answered, such as "401 UNAUTHORIZED".
      */
-    private OpenTransaction holdTheFailureCounterOf(String clientAddress) throws SQLException {
-        return runInOpenTransaction(
-                "INSERT INTO failed_logins (ip, failures, last_failure_at) VALUES (?, 0, now())", clientAddress);
-    }
-
-    private static List<String> statusesOf(List<Future<Outcome>> outcomes) throws Exception {
-        List<String> statuses = new ArrayList<>();
-        for (Future<Outcome> outcome : outcomes) {
-            statuses.add(outcome.get(10, TimeUnit.SECONDS).status());
+    private static List<String> sendAllAtOnce(int times, Request request) throws Exception {
+        ExecutorService senders = Executors.newFixedThreadPool(times);
+        try {
+            CountDownLatch ready = new CountDownLatch(times);
+            CountDownLatch go = new CountDownLatch(1);
+            List<Future<String>> pending = new ArrayList<>();
+            for (int i = 0; i < times; i++) {
+                pending.add(senders.submit(() -> {
+                    ready.countDown();
+                    go.await();
+                    return outcomeOf(request).status();
+                }));
+            }
+            assertThat(ready.await(10, TimeUnit.SECONDS)).as("all threads ready to send").isTrue();
+            go.countDown();
+            List<String> answers = new ArrayList<>();
+            for (Future<String> answer : pending) {
+                answers.add(answer.get(10, TimeUnit.SECONDS));
+            }
+            return answers;
+        } finally {
+            senders.shutdownNow();
         }
-        return statuses;
     }
 }
