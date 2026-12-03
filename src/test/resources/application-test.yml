@@ -1,4 +1,7 @@
 app:
+  password-reset:
+    url: http://localhost:3000/reset-password
+    mail-from: no-reply@test.local
   jwt:
     # test-only key, never used outside tests
     secret: dGVzdC1vbmx5LXNlY3JldC1rZXktZm9yLWp3dC0zMi1ieXRlcyE=
@@ -19,3 +22,8 @@ spring:
       # more than production's 10: a race test has 10 requests wait for one lock at the same moment, each holding
       # a connection, while the test itself holds that lock and checks who waits, on connections of its own
       maximum-pool-size: 20
+  mail:
+    properties:
+      # the Mailpit test container speaks plain SMTP, like compose's (production default: STARTTLS required)
+      mail.smtp.starttls.enable: false
+      mail.smtp.starttls.required: false

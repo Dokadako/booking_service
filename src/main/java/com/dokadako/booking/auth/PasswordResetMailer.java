@@ -1,17 +1,19 @@
 package com.dokadako.booking.auth;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.mail.MailException;
+import org.springframework.mail.MailSendException;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.event.TransactionalEventListener;
 
 /**
- * Sends the reset email once the transaction that created the link has committed, so no email goes out for a link
- * that was rolled back. It runs on the background thread of {@link PasswordResetService#request}, so a slow mail
- * server never slows down the API (and SMTP timeouts in application.yml keep it from hanging forever).
+ * Sends the reset email. Called after the link's transaction has ended, on the background thread of
+ * {@link PasswordResetService#requestReset}; the SMTP timeouts in application.yml keep it from hanging forever.
  */
 @Component
 class PasswordResetMailer {
@@ -26,11 +28,10 @@ class PasswordResetMailer {
         this.properties = properties;
     }
 
-    @TransactionalEventListener
-    void send(PasswordResetRequested event) {
+    void send(NewResetLink link) {
         SimpleMailMessage message = new SimpleMailMessage();
         message.setFrom(properties.mailFrom());
-        message.setTo(event.email());
+        message.setTo(link.email());
         message.setSubject("Reset your Booking Service password");
         message.setText("""
                 Someone, hopefully you, asked to reset the password of your Booking Service account.
@@ -39,23 +40,32 @@ class PasswordResetMailer {
                 %s?token=%s
 
                 If you did not ask for this, ignore this email: your password stays the same.
-                """.formatted(properties.ttl().toMinutes(), properties.url(), event.token()));
+                """.formatted(properties.ttl().toMinutes(), properties.url(), link.token()));
         try {
             mailSender.send(message);
         } catch (MailException ex) {
-            log.error("Could not send the password reset email to user {}: {}", event.userId(), causeChain(ex));
+            log.error("Could not send the password reset email to user {}: {}", link.userId(), describe(ex));
         }
     }
 
     /**
-     * Only the exception classes, e.g. "MailSendException <- SMTPAddressFailedException": their messages can quote
-     * the mail server's reply, which often names the recipient's address, and the failed message holds the token.
+     * The exception classes, e.g. "MailSendException, SendFailedException, SMTPAddressFailedException" for a rejected
+     * recipient — enough to tell it from a login or TLS failure. Never their messages: those quote the mail server's
+     * reply, which often names the recipient's address, and the failed message, which holds the token.
      */
-    private static String causeChain(Throwable ex) {
-        StringBuilder chain = new StringBuilder(ex.getClass().getSimpleName());
-        for (Throwable cause = ex.getCause(); cause != null; cause = cause.getCause()) {
-            chain.append(" <- ").append(cause.getClass().getSimpleName());
+    static String describe(MailException ex) {
+        List<Throwable> problems = new ArrayList<>();
+        for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
+            problems.add(cause);
         }
-        return chain.toString();
+        // A rejected recipient is reported per message, not as a cause.
+        if (ex instanceof MailSendException sendFailure) {
+            for (Exception messageFailure : sendFailure.getMessageExceptions()) {
+                for (Throwable cause = messageFailure; cause != null; cause = cause.getCause()) {
+                    problems.add(cause);
+                }
+            }
+        }
+        return String.join(", ", problems.stream().map(problem -> problem.getClass().getSimpleName()).toList());
     }
 }

@@ -8,13 +8,16 @@ import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.SmartInitializingSingleton;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Creates or updates the administrator from ADMIN_EMAIL / ADMIN_PASSWORD (validated by {@link AdminProperties}),
- * so no credentials live in code or migrations. Changing ADMIN_PASSWORD and restarting changes the password.
+ * Creates the administrator from ADMIN_EMAIL / ADMIN_PASSWORD (validated by {@link AdminProperties}), so no
+ * credentials live in code or migrations. ADMIN_PASSWORD is the password the admin starts with; later it changes
+ * only with a password reset, or with ADMIN_PASSWORD_ROTATE=true for one restart. Overwriting it on every start
+ * would undo a reset made because the old password leaked.
  * <p>
  * Runs when all beans exist. Spring Boot opens Tomcat's port only after that, when the context starts, so nobody
  * can register the admin's email as a regular user first.
@@ -28,14 +31,16 @@ class AdminInitializer implements SmartInitializingSingleton {
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final TransactionTemplate transactionTemplate;
+    private final ApplicationEventPublisher events;
     private final Clock clock;
 
     AdminInitializer(AdminProperties properties, UserRepository userRepository, PasswordEncoder passwordEncoder,
-                     TransactionTemplate transactionTemplate, Clock clock) {
+                     TransactionTemplate transactionTemplate, ApplicationEventPublisher events, Clock clock) {
         this.properties = properties;
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.transactionTemplate = transactionTemplate;
+        this.events = events;
         this.clock = clock;
     }
 
@@ -64,9 +69,16 @@ class AdminInitializer implements SmartInitializingSingleton {
             throw new IllegalStateException(
                     "ADMIN_EMAIL %s belongs to a regular user; choose another address".formatted(email));
         }
-        if (!passwordEncoder.matches(properties.password(), user.getPasswordHash())) {
+        if (passwordEncoder.matches(properties.password(), user.getPasswordHash())) {
+            return;
+        }
+        if (properties.rotatePassword()) {
             user.changePasswordHash(passwordEncoder.encode(properties.password()));
-            log.info("Changed the password of admin user {}", email);
+            events.publishEvent(new PasswordChanged(user.getId()));
+            log.info("Changed the password of admin user {} (ADMIN_PASSWORD_ROTATE); unset that flag now", email);
+        } else {
+            log.info("Admin user {} has a password other than ADMIN_PASSWORD (changed by a reset?); keeping it. "
+                    + "Set ADMIN_PASSWORD_ROTATE=true for one restart to replace it.", email);
         }
     }
 

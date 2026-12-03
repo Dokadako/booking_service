@@ -1,7 +1,9 @@
 server:
-  # Behind a reverse proxy (Render, Fly.io, nginx) set FORWARD_HEADERS_STRATEGY=framework, so the client's address
-  # is read from X-Forwarded-For. Without a proxy keep "none": clients could otherwise send a fake address and
-  # dodge the login limit.
+  # Behind a reverse proxy (Render, Fly.io, nginx), set FORWARD_HEADERS_STRATEGY=native: Tomcat then reads
+  # X-Forwarded-For from the right and takes the first address that is not a trusted proxy, i.e. the client.
+  # Trusted proxies default to private networks; set SERVER_TOMCAT_REMOTEIP_INTERNAL_PROXIES (a regular
+  # expression) if your proxy is elsewhere. Do not use "framework": it takes the leftmost value, which the client
+  # writes itself, so anyone could pretend to be any IP. Without a proxy keep "none".
   forward-headers-strategy: ${FORWARD_HEADERS_STRATEGY:none}
 
 spring:
@@ -21,7 +23,10 @@ spring:
     password: ${MAIL_PASSWORD:}
     properties:
       mail.smtp.auth: ${MAIL_SMTP_AUTH:false}
-      mail.smtp.starttls.enable: ${MAIL_STARTTLS:false}
+      # Encrypted by default: reset emails carry a token that takes over the account. compose.yaml turns it off
+      # for Mailpit, which runs locally without TLS.
+      mail.smtp.starttls.enable: ${MAIL_STARTTLS:true}
+      mail.smtp.starttls.required: ${MAIL_STARTTLS:true}
       # JavaMail waits forever by default; a hung mail server would then block the background threads.
       mail.smtp.connectiontimeout: 5000
       mail.smtp.timeout: 5000
@@ -38,16 +43,18 @@ spring:
 
 app:
   password-reset:
-    # The page that reads ?token=... and calls POST /api/auth/password-reset/confirm (a frontend).
-    url: ${PASSWORD_RESET_URL:http://localhost:3000/reset-password}
+    # The page that reads ?token=... and calls POST /api/auth/password-reset/confirm (a frontend). No defaults for
+    # the URL and the sender: a forgotten setting must stop the app, not send tokens to the wrong place.
+    url: ${PASSWORD_RESET_URL:}
     ttl: 10m
-    mail-from: ${MAIL_FROM:no-reply@booking.local}
+    mail-from: ${MAIL_FROM:}
   jwt:
     secret: ${JWT_SECRET:}
     ttl: ${JWT_TTL:1h}
   admin:
     email: ${ADMIN_EMAIL:}
     password: ${ADMIN_PASSWORD:}
+    rotate-password: ${ADMIN_PASSWORD_ROTATE:false}
 
 springdoc:
   # The API docs map every endpoint; they are off unless enabled, e.g. by compose.yaml for local development.

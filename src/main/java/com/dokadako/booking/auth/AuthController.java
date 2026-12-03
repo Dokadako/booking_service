@@ -18,10 +18,13 @@ class AuthController {
 
     private final AuthService authService;
     private final PasswordResetService passwordResetService;
+    private final ResetRequestLimiter resetRequestLimiter;
 
-    AuthController(AuthService authService, PasswordResetService passwordResetService) {
+    AuthController(AuthService authService, PasswordResetService passwordResetService,
+                   ResetRequestLimiter resetRequestLimiter) {
         this.authService = authService;
         this.passwordResetService = passwordResetService;
+        this.resetRequestLimiter = resetRequestLimiter;
     }
 
     @PostMapping("/register")
@@ -30,18 +33,23 @@ class AuthController {
         return authService.register(request);
     }
 
-    /** The client's address comes from the connection, or from X-Forwarded-For behind a proxy (application.yml). */
+    /** The client's IP comes from the connection, or from X-Forwarded-For behind a trusted proxy (application.yml). */
     @PostMapping("/login")
     AuthDtos.TokenResponse login(@Valid @RequestBody AuthDtos.LoginRequest request, HttpServletRequest http) {
         return authService.login(request, http.getRemoteAddr());
     }
 
-    /** Always 202 with the same text, so the answer does not reveal whether the email is registered. */
+    /**
+     * Always 202 with the same text, so the answer does not reveal whether the email is registered. Requests over
+     * the per-IP rate limit are answered the same way but not processed.
+     */
     @PostMapping("/password-reset")
     @ResponseStatus(HttpStatus.ACCEPTED)
     AuthDtos.MessageResponse requestPasswordReset(@Valid @RequestBody AuthDtos.PasswordResetRequest request,
                                                   HttpServletRequest http) {
-        passwordResetService.request(request.email(), http.getRemoteAddr());
+        if (resetRequestLimiter.tryAcquire(http.getRemoteAddr())) {
+            passwordResetService.requestReset(request.email(), http.getRemoteAddr());
+        }
         return new AuthDtos.MessageResponse(
                 "If an account exists for this email, we have sent it a link to reset the password.");
     }

@@ -44,7 +44,7 @@ Integration tests start a real PostgreSQL with Testcontainers, so Docker must be
 | Method | Path | Access |
 |---|---|---|
 | POST | `/api/auth/register` | public |
-| POST | `/api/auth/login` | public; `429` after 5 failed attempts from the same IP address |
+| POST | `/api/auth/login` | public; `429` once failures from the same IP reach 5 |
 | POST | `/api/auth/password-reset` | public; always `202`, emails a link if the account exists |
 | POST | `/api/auth/password-reset/confirm` | public; token from the link + new password |
 | GET | `/api/rooms`, `/api/rooms/{id}` | authenticated |
@@ -101,26 +101,47 @@ Rules and costs:
 
 ## Login protection and password reset
 
-- **Failed logins are counted per IP address**, never per account: guessing someone's password cannot lock
-  them out. After 5 failures in a row from one address, every login from it is refused with `429` — even with
-  the right password, and before BCrypt runs, so guessing also costs no CPU. A successful login resets the count.
+- **Failed logins are limited per client IP**, never per account: guessing someone's password cannot lock
+  them out. Once the failures from one IP add up to 5, every login from it is refused with `429` — even with the
+  right password, and before BCrypt runs, so guessing also costs no CPU.
+- **Each attempt is counted before the password is checked**, under a lock on the IP. Counting afterwards let a
+  burst of parallel guesses all pass the check during the 0.1 s BCrypt takes.
+- **Failures are kept per (IP, email tried)**, and a successful login forgives only its own email's failures.
+  Clearing the whole IP instead would let anyone guess four times at a victim, log into their own account to reset
+  the count, and repeat forever.
+- **IPv6 clients are counted by their /64 prefix**: one client usually controls a whole /64 and could otherwise
+  take a new address for every request. `::ffff:1.2.3.4` counts as `1.2.3.4`.
 - **The only way to unblock is a password reset**: `POST /api/auth/password-reset` emails a one-time link,
-  valid for 10 minutes. Completing it changes the password and unblocks the address the reset was requested
-  from. The answer is the same whether or not the email is registered, and the request is processed in the
-  background after the answer, so its timing does not reveal it either. At most 3 emails per account and 10 per
-  address per hour; parallel requests wait on PostgreSQL advisory locks, so they cannot exceed the caps.
+  valid for 10 minutes. Completing it changes the password and unblocks the IP the reset was requested from.
+  The answer is always `202` with the same text, and the request is processed in the background on its own small
+  thread pool, so neither the answer nor its timing reveals whether the email is registered. At most 3 emails
+  per account and 10 per IP per hour; parallel requests wait on PostgreSQL advisory locks (a lock on a value
+  rather than a row), so they cannot exceed the caps. Each IP may queue at most 5 requests a minute, so one
+  client cannot fill the queue and delay everyone else's reset.
 - **Only a SHA-256 hash of the link's token is stored**; the token exists only in the email. A fast hash is
   enough because the token is 256 random bits, not a password a person chose.
-- **Known limitation:** someone with a registered account can lift their own address's block by resetting
-  their own password, then guess 5 more times. The email caps bound this (about 50 guesses per address per
-  hour); restricting sign-up to verified university emails will make extra accounts hard to get.
-- **Known trade-off:** users behind one shared address (a campus network, a dormitory) share the count, so one
-  person's 5 wrong guesses block login for all of them until someone resets a password.
-- Behind a reverse proxy, set `FORWARD_HEADERS_STRATEGY=framework` so the real client address is used. Without
-  a proxy keep the default `none`, or clients could send a fake `X-Forwarded-For` and dodge the limit.
-- Mail: `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_SMTP_AUTH`, `MAIL_STARTTLS`, `MAIL_FROM`;
-  `PASSWORD_RESET_URL` is the frontend page that receives `?token=...`. Until there is a frontend, copy the
-  token from the email in Mailpit and call the confirm endpoint from Swagger.
+- A daily job deletes failures older than 30 days (unless their IP is blocked) and expired links.
+
+Trade-offs and limits:
+- Users behind one shared IP (a campus network, a dormitory) share the count: 5 wrong guesses from anyone there
+  block login for all of them until someone resets a password.
+- Someone with a registered account can lift their own IP's block by resetting their own password, then guess
+  5 more times. The email caps bound this to about 50 extra guesses per IP per hour; restricting sign-up to
+  verified university emails will make extra accounts hard to get.
+- A reset does not log out existing sessions: JWTs stay valid until they expire (at most `JWT_TTL`, 24 h).
+- The token travels in the link's query string. The frontend page that receives it should send
+  `Referrer-Policy: no-referrer`, so the token does not leak to other sites.
+
+Configuration:
+- Behind a reverse proxy, set `FORWARD_HEADERS_STRATEGY=native` so the real client IP is used (Tomcat reads
+  `X-Forwarded-For` from the right and stops at the first untrusted address). Never `framework`: it trusts the
+  leftmost value, which the client writes itself. Without a proxy keep the default `none` — but behind a proxy
+  `none` makes every client look like the proxy, so 5 failures from anyone would block all logins.
+- Mail: `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_SMTP_AUTH`. STARTTLS is required by
+  default (`MAIL_STARTTLS=false` only for a local catcher like Mailpit).
+- Required, without defaults (the app does not start without them): `MAIL_FROM`, and `PASSWORD_RESET_URL`, the
+  frontend page that receives `?token=...` — https, or http only for localhost. compose.yaml sets local values.
+  Until there is a frontend, copy the token from the email in Mailpit and call the confirm endpoint from Swagger.
 
 ## Security notes
 - **Passwords:** BCrypt, at most 72 bytes (see `Passwords`: BCrypt would ignore the rest). Login gives the same
@@ -131,11 +152,11 @@ Rules and costs:
   revoked. Changing `JWT_SECRET` logs everyone out. Change it whenever the database is reset: user ids start
   from 1 again, so an old token would act as whichever new user gets its id.
 - **Admin:** created from `ADMIN_EMAIL` / `ADMIN_PASSWORD` (both or neither; at least 12 characters) before
-  the server accepts requests. Consequences of keeping the admin in environment variables:
-  - changing `ADMIN_PASSWORD` and restarting changes the admin's password, but tokens already issued stay
-    valid until they expire; after a leak, change `JWT_SECRET` too;
-  - changing `ADMIN_EMAIL` creates a second admin and leaves the old one an admin (a warning is logged on
-    every start until it is demoted in the database).
+  the server accepts requests. `ADMIN_PASSWORD` is only the starting password: later the admin changes it with a
+  password reset, and a restart does not undo that. To replace it from the environment (for example after a
+  leak), set `ADMIN_PASSWORD_ROTATE=true` for one restart; open reset links are then used up. Changing
+  `ADMIN_EMAIL` creates a second admin and leaves the old one an admin (a warning is logged on every start).
+  Tokens issued before a password change stay valid until they expire; after a leak, change `JWT_SECRET` too.
 - **Database:** the app connects as a role that owns its database but is not a superuser; compose publishes
   PostgreSQL on `127.0.0.1` only.
 - **API docs** are off unless `API_DOCS_ENABLED=true`.

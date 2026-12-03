@@ -50,29 +50,29 @@ class AuthService {
 
     /**
      * Not transactional: no database connection is held while BCrypt runs (about 0.1 s per attempt).
-     * A blocked address is refused before the password is checked, so it cannot keep guessing.
+     * The attempt is counted before the password is checked, and a blocked IP is refused right there.
      */
     AuthDtos.TokenResponse login(AuthDtos.LoginRequest request, String clientIp) {
-        loginThrottle.checkNotBlocked(clientIp);
-        Optional<User> user = findUserWithPassword(request);
+        String email = Emails.normalize(request.email());
+        loginThrottle.reserveAttempt(clientIp, email);
+        Optional<User> user = findUserIfPasswordMatches(email, request.password());
         if (user.isEmpty()) {
-            loginThrottle.recordFailure(clientIp);
             throw new BadCredentialsException("Invalid email or password");
         }
-        loginThrottle.clearFailures(clientIp);
+        loginThrottle.forgiveFailures(clientIp, email);
         return tokenService.issue(user.get());
     }
 
-    private Optional<User> findUserWithPassword(AuthDtos.LoginRequest request) {
+    private Optional<User> findUserIfPasswordMatches(String email, String password) {
         // No stored password is longer (see Passwords), and BCrypt would ignore the extra bytes.
         // Rejected before any lookup, so it takes the same time whether or not the email exists.
-        if (!Passwords.fitsBCrypt(request.password())) {
+        if (!Passwords.fitsBCrypt(password)) {
             return Optional.empty();
         }
-        Optional<User> user = userRepository.findByEmail(Emails.normalize(request.email()));
+        Optional<User> user = userRepository.findByEmail(email);
         // Check a password even for an unknown email, so the response time does not reveal which emails exist.
         String passwordHash = user.map(User::getPasswordHash).orElse(dummyPasswordHash);
-        boolean passwordMatches = passwordEncoder.matches(request.password(), passwordHash);
+        boolean passwordMatches = passwordEncoder.matches(password, passwordHash);
         return passwordMatches ? user : Optional.empty();
     }
 }

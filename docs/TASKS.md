@@ -42,6 +42,8 @@ Two bookings of the same room must not overlap: `a.start < b.end AND b.start < a
 - Login protection ✅: after 5 failed logins from an IP address, logins from it are refused until a password
   reset requested from it is completed (emailed one-time link, 10 minutes). Decided: per IP only, no account
   lockout; users behind one shared address share the count (see README).
+- Reset email caps count per account, and sign-up is unverified, so aliases (`me+1@…`, `me+2@…`) multiply the
+  emails one mailbox can receive. Email verification at sign-up (planned with the university pivot) fixes it.
 - Registration answers `409 Email is already registered`, which reveals that an account exists. Fix together
   with email verification (answer the same way either way and send an email).
 - Per-user booking limits (how many and how far ahead): depends on who the service is for; to be decided.

@@ -16,6 +16,9 @@ interface PasswordResetTokenRepository extends JpaRepository<PasswordResetToken,
 
     long countByRequestedFromIpAndCreatedAtAfter(String ip, Instant since);
 
+    @Query("select t.user.id from PasswordResetToken t where t.tokenHash = :tokenHash")
+    Optional<Long> findUserIdByTokenHash(String tokenHash);
+
     /**
      * A link that is neither used nor expired, locked until the transaction ends: if the same link is submitted
      * twice at once, the second request waits, then finds it used.
@@ -26,8 +29,13 @@ interface PasswordResetTokenRepository extends JpaRepository<PasswordResetToken,
             where t.tokenHash = :tokenHash and t.usedAt is null and t.expiresAt > :now""")
     Optional<PasswordResetToken> findUsableForUpdate(String tokenHash, Instant now);
 
-    /** Uses up every open link of the user, so an older email cannot change the password again. */
+    /** Marks every open link of the user as used: written straight to the database, not to loaded entities. */
     @Modifying
     @Query("update PasswordResetToken t set t.usedAt = :now where t.user.id = :userId and t.usedAt is null")
     void useUpAllOpenLinks(long userId, Instant now);
+
+    /** Links that expired before {@code cutoff} serve no purpose any more. */
+    @Modifying
+    @Query("delete from PasswordResetToken t where t.expiresAt < :cutoff")
+    int deleteExpiredBefore(Instant cutoff);
 }

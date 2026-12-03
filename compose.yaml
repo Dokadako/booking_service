@@ -44,6 +44,9 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       MAIL_HOST: mailpit
       MAIL_PORT: "1025"
+      MAIL_STARTTLS: "false"
+      MAIL_FROM: no-reply@booking.localhost
+      PASSWORD_RESET_URL: http://localhost:3000/reset-password
       # Swagger UI for local development; keep it off in production.
       API_DOCS_ENABLED: ${API_DOCS_ENABLED:-true}
     ports:
