@@ -1,7 +1,7 @@
 services:
   db:
     # Same digest as POSTGRES_IMAGE in AbstractIntegrationTest: update both together.
-    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
     environment:
       # The superuser is only used by the init script; the application connects as the role it creates.
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
